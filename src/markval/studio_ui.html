@@ -1,0 +1,949 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>markval studio — 出典文献キュレーション</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --surface: #162032;
+      --border: #334155;
+      --fg: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --success: #10b981;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --anchor: #38bdf8;
+      --value: #fb923c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", "Noto Sans JP", sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      font-size: 13px;
+    }
+    button, input, select, textarea {
+      font: inherit;
+      color: var(--fg);
+    }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      border-radius: 6px;
+      padding: 5px 10px;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    button:hover { background: #26354d; }
+    button.primary { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
+    button.primary:hover { background: var(--primary-hover); }
+    button.success { background: var(--success); border-color: var(--success); color: #052e16; font-weight: 600; }
+    button.danger { border-color: rgba(239,68,68,0.5); color: #fca5a5; }
+    button.danger:hover { background: rgba(239,68,68,0.18); }
+    button.active-mode {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+      font-weight: 600;
+    }
+    input, select, textarea {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+      width: 100%;
+    }
+    input:focus, select:focus, textarea:focus {
+      outline: 2px solid var(--primary);
+      outline-offset: -1px;
+    }
+    header {
+      background: var(--card);
+      border-bottom: 1px solid var(--border);
+      padding: 8px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .badge {
+      background: var(--primary);
+      color: #fff;
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-weight: 700;
+      font-size: 12px;
+    }
+    .pill {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 2px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .pill.dirty {
+      border-color: var(--warn);
+      color: var(--warn);
+    }
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(420px, 46%) 1fr;
+      gap: 12px;
+      padding: 12px;
+      min-height: 0;
+    }
+    .pane {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .pane-head {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 8px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .pdf-scroll {
+      flex: 1;
+      overflow: auto;
+      background: #0b1120;
+      padding: 14px;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }
+    .pdf-stage {
+      position: relative;
+      display: inline-block;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+      user-select: none;
+    }
+    .pdf-stage img {
+      display: block;
+      max-width: 100%;
+      height: auto;
+      pointer-events: none;
+    }
+    .pdf-stage svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      cursor: crosshair;
+    }
+    .bbox-rect { cursor: pointer; transition: fill-opacity 0.1s; }
+    .right-col {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-height: 0;
+    }
+    .meta-bar {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 8px;
+      align-items: end;
+      flex-shrink: 0;
+    }
+    .field-label {
+      display: block;
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 3px;
+    }
+    .table-wrap {
+      flex: 1;
+      overflow: auto;
+      min-height: 0;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    th {
+      position: sticky;
+      top: 0;
+      background: var(--surface);
+      color: var(--muted);
+      text-align: left;
+      padding: 7px 8px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+      z-index: 1;
+    }
+    td {
+      padding: 6px 8px;
+      border-bottom: 1px solid rgba(51,65,85,0.55);
+      vertical-align: middle;
+    }
+    tr.rec-row { cursor: pointer; }
+    tr.rec-row:hover { background: rgba(59,130,246,0.08); }
+    tr.rec-row.selected {
+      background: rgba(59,130,246,0.18);
+      outline: 1px solid var(--primary);
+      outline-offset: -1px;
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .status-dot {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .st-ok { background: rgba(16,185,129,0.18); color: #34d399; }
+    .st-pending { background: rgba(148,163,184,0.15); color: var(--muted); }
+    .editor {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      flex-shrink: 0;
+    }
+    .editor-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .span-2 { grid-column: span 2; }
+    .span-4 { grid-column: span 4; }
+    .toast {
+      position: fixed;
+      bottom: 16px;
+      right: 16px;
+      background: var(--card);
+      border: 1px solid var(--success);
+      color: var(--fg);
+      padding: 8px 14px;
+      border-radius: 8px;
+      box-shadow: 0 8px 20px rgba(0,0,0,0.4);
+      display: none;
+      z-index: 100;
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="brand">
+      <span class="badge">markval studio</span>
+      <select id="docSelect" style="width: 280px;"></select>
+      <span id="progressPill" class="pill">0 / 0 確定</span>
+      <span id="dirtyPill" class="pill" style="display:none;">未保存の変更あり</span>
+    </div>
+    <div class="toolbar">
+      <button id="rebuildBtn" title="PDFから機械抽出し直す">ドラフト再抽出</button>
+      <button id="saveBtn" class="primary">JSONを保存 (⌘S)</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <!-- Left Pane: PDF Viewer + Drag BBox -->
+    <section class="pane">
+      <div class="pane-head">
+        <div style="display:flex; align-items:center; gap:6px;">
+          <button id="prevPageBtn">◀</button>
+          <span style="display:flex; align-items:center; gap:4px;">
+            p.<input id="pageInput" type="number" min="1" value="1" style="width:60px; text-align:center;" />
+            <span id="totalPagesLabel" style="color:var(--muted);">/ 1</span>
+          </span>
+          <button id="nextPageBtn">▶</button>
+        </div>
+
+        <div style="display:flex; align-items:center; gap:5px;">
+          <button id="modeDragValBtn" style="display:none;" title="選択中レコードの値BBoxを修正（再クリックで解除）">値BBox修正</button>
+          <button id="modeDragAncBtn" style="display:none;" title="選択中レコードのアンカーBBoxを修正（再クリックで解除）">アンカー修正</button>
+        </div>
+      </div>
+
+      <div class="pdf-scroll">
+        <div id="pdfStage" class="pdf-stage">
+          <img id="pageImg" alt="PDF Page" />
+          <svg id="bboxOverlay"></svg>
+        </div>
+      </div>
+
+      <div class="pane-head" style="border-top:1px solid var(--border); border-bottom:none; font-size:12px; color:var(--muted);">
+        <div>
+          <span style="color:var(--anchor);">■ アンカーBBox</span> &nbsp;
+          <span style="color:var(--value);">■ 値BBox</span> &nbsp;
+          <span id="modeHint">枠をクリックで選択</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Pane: Metadata, Records Table, Editor -->
+    <section class="right-col">
+      <!-- Document Category & Batch Verify -->
+      <div class="meta-bar">
+        <div>
+          <label class="field-label">文献カテゴリ</label>
+          <input id="docCategory" type="text" placeholder="例: ICRP Pub.107" />
+        </div>
+        <div>
+          <button id="verifyPageBtn">表示中を確定</button>
+        </div>
+      </div>
+
+      <!-- Records List -->
+      <div class="pane" style="flex:1;">
+        <div class="pane-head">
+          <div style="display:flex; align-items:center; gap:8px; flex:1;">
+            <label style="display:flex; align-items:center; gap:4px; white-space:nowrap; cursor:pointer;">
+              <input id="filterPageChk" type="checkbox" checked style="width:auto;" /> 現在ページのみ
+            </label>
+            <label style="display:flex; align-items:center; gap:4px; white-space:nowrap; cursor:pointer;">
+              <input id="filterUnverifiedChk" type="checkbox" style="width:auto;" /> 未確定のみ
+            </label>
+            <input id="searchInput" type="text" placeholder="検索（核種・トークン・備考...）" style="max-width:220px;" />
+          </div>
+          <div style="display:flex; gap:6px;">
+            <button id="delRecordBtn" class="danger">削除</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:48px;">P</th>
+                <th>アンカー</th>
+                <th>物理量 / 列</th>
+                <th>トークン (数値)</th>
+                <th>単位</th>
+                <th>備考 (LLM判断ヒント)</th>
+                <th style="width:72px;">状態</th>
+              </tr>
+            </thead>
+            <tbody id="recordsBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Selected Record Editor -->
+      <div class="editor">
+        <div style="display:flex; align-items:center; justify-content:space-between;">
+          <strong style="font-size:12px;">選択レコード編集 <span id="editRecId" class="mono" style="color:var(--muted);"></span></strong>
+          <div style="display:flex; gap:6px;">
+            <button id="verifyBtn" class="success">確定 (Verify)</button>
+          </div>
+        </div>
+
+        <div id="editorEmpty" style="color:var(--muted); padding:12px 0; font-size:12px;">
+          枠または一覧をクリックして選択するか、PDF上をドラッグして新規レコードを追加してください。
+        </div>
+
+        <div id="editorFields" class="editor-grid" style="display:none;">
+          <div>
+            <label class="field-label">PDFページ</label>
+            <input id="fPdfPage" type="number" min="1" />
+          </div>
+          <div>
+            <label class="field-label">記載ページ (doc_page)</label>
+            <input id="fDocPage" type="text" placeholder="例: p.74" />
+          </div>
+          <div class="span-2">
+            <label class="field-label">セクション / 表名</label>
+            <input id="fSection" type="text" placeholder="例: 表A.1 核種壊変データ" />
+          </div>
+
+          <div>
+            <label class="field-label">アンカー (正規化)</label>
+            <input id="fAnchor" type="text" class="mono" placeholder="例: Co-60" />
+          </div>
+          <div>
+            <label class="field-label">PDF表記アンカー</label>
+            <input id="fRawAnchor" type="text" class="mono" placeholder="例: 60Co" />
+          </div>
+          <div>
+            <label class="field-label">物理量 / 列の意味</label>
+            <input id="fQuantity" type="text" placeholder="例: 半減期, 下限数量, AP" />
+          </div>
+          <div>
+            <label class="field-label">単位</label>
+            <input id="fUnit" type="text" placeholder="例: y, d, Bq, pSv·cm²" />
+          </div>
+
+          <div class="span-2">
+            <label class="field-label">PDF表記トークン (source_token)</label>
+            <input id="fToken" type="text" class="mono" placeholder="例: 9.4399E‒01" />
+          </div>
+          <div class="span-2">
+            <label class="field-label">数値 (numeric_value)</label>
+            <input id="fNumeric" type="text" class="mono" placeholder="例: 0.94399" />
+          </div>
+
+          <div class="span-4">
+            <label class="field-label">備考欄 (どういう時に使うか／曖昧な候補が複数ある際のLLM判断指針)</label>
+            <textarea id="fNotes" rows="2" placeholder="例: Cs-137の娘核種Ba-137mの分岐比。平衡計算で0.944として使われる。"></textarea>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const state = {
+      docsList: [],
+      doc: null,
+      currentPage: 1,
+      selectedId: null,
+      mode: "default", // "default" (click=select, drag=add) | "drag_value" | "drag_anchor"
+      dirty: false,
+      drag: null, // { startX, startY, curX, curY }
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function toast(msg, isErr = false) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.style.borderColor = isErr ? "var(--danger)" : "var(--success)";
+      el.style.display = "block";
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => { el.style.display = "none"; }, 2600);
+    }
+
+    function setDirty(v) {
+      state.dirty = v;
+      $("dirtyPill").style.display = v ? "inline-block" : "none";
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, opts);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    async function init() {
+      const info = await api("/api/docs");
+      state.docsList = info.docs || [];
+      const sel = $("docSelect");
+      sel.innerHTML = state.docsList.map(d =>
+        `<option value="${d.source_pdf}">${d.source_pdf} (${d.has_json ? `${d.verified_count}/${d.record_count}確定` : "未抽出"})</option>`
+      ).join("");
+      if (state.docsList.length > 0) {
+        await loadDoc(state.docsList[0].source_pdf);
+      }
+    }
+
+    async function loadDoc(pdfName, rebuild = false) {
+      toast(`${pdfName} を読み込み中...`);
+      const data = await api("/api/docs/load", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pdf_name: pdfName, rebuild }),
+      });
+      state.doc = data;
+      state.currentPage = 1;
+      state.selectedId = data.records.length ? data.records[0].id : null;
+      setDirty(false);
+      $("docCategory").value = data.category || "";
+      $("saveBtn").title = data.json_path ? `保存先: ${data.json_path}` : "";
+      $("totalPagesLabel").textContent = `/ ${data.total_pages}`;
+      $("pageInput").max = data.total_pages;
+      renderPage();
+      renderTable();
+      renderEditor();
+      updateProgress();
+      toast(`${pdfName} (${data.records.length}件) を読み込みました`);
+    }
+
+    function updateProgress() {
+      if (!state.doc) return;
+      const total = state.doc.records.length;
+      const verified = state.doc.records.filter(r => r.verified).length;
+      $("progressPill").textContent = `${verified} / ${total} 確定`;
+    }
+
+    function currentPageSize() {
+      if (!state.doc || !state.doc.page_sizes || !state.doc.page_sizes[state.currentPage - 1]) {
+        return [595, 842];
+      }
+      return state.doc.page_sizes[state.currentPage - 1];
+    }
+
+    function renderPage() {
+      if (!state.doc) return;
+      $("pageInput").value = state.currentPage;
+      const [wPt, hPt] = currentPageSize();
+      const img = $("pageImg");
+      img.src = `/api/page-image?pdf=${encodeURIComponent(state.doc.source_pdf)}&page=${state.currentPage}&dpi=150`;
+      const svg = $("bboxOverlay");
+      svg.setAttribute("viewBox", `0 0 ${wPt} ${hPt}`);
+      renderOverlay();
+    }
+
+    function renderOverlay() {
+      const svg = $("bboxOverlay");
+      if (!state.doc) { svg.innerHTML = ""; return; }
+      const pageRecs = state.doc.records.filter(r => r.pdf_page === state.currentPage);
+      let html = "";
+      for (const r of pageRecs) {
+        const isSel = r.id === state.selectedId;
+        if (r.anchor_bbox && r.anchor_bbox.length === 4) {
+          const [x0, y0, x1, y1] = r.anchor_bbox;
+          html += `<rect class="bbox-rect" data-id="${r.id}" x="${x0}" y="${y0}" width="${Math.max(1, x1 - x0)}" height="${Math.max(1, y1 - y0)}"
+            fill="var(--anchor)" fill-opacity="${isSel ? 0.25 : 0.08}"
+            stroke="var(--anchor)" stroke-width="${isSel ? 1.8 : 0.9}" />`;
+        }
+        if (r.value_bbox && r.value_bbox.length === 4) {
+          const [x0, y0, x1, y1] = r.value_bbox;
+          html += `<rect class="bbox-rect" data-id="${r.id}" x="${x0}" y="${y0}" width="${Math.max(1, x1 - x0)}" height="${Math.max(1, y1 - y0)}"
+            fill="var(--value)" fill-opacity="${isSel ? 0.28 : 0.09}"
+            stroke="var(--value)" stroke-width="${isSel ? 1.8 : 0.9}" />`;
+        }
+      }
+      if (state.drag) {
+        const x = Math.min(state.drag.startX, state.drag.curX);
+        const y = Math.min(state.drag.startY, state.drag.curY);
+        const w = Math.abs(state.drag.curX - state.drag.startX);
+        const h = Math.abs(state.drag.curY - state.drag.startY);
+        const col = state.mode === "drag_anchor" ? "var(--anchor)" : "var(--value)";
+        html += `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${col}" fill-opacity="0.2" stroke="${col}" stroke-width="1.5" stroke-dasharray="4 2" />`;
+      }
+      svg.innerHTML = html;
+
+      svg.querySelectorAll(".bbox-rect").forEach(el => {
+        el.addEventListener("click", (e) => {
+          if (state.mode !== "default") return;
+          e.stopPropagation();
+          selectRecord(el.getAttribute("data-id"));
+        });
+      });
+    }
+
+    function filteredRecords() {
+      if (!state.doc) return [];
+      const onlyPage = $("filterPageChk").checked;
+      const onlyUnv = $("filterUnverifiedChk").checked;
+      const q = $("searchInput").value.trim().toLowerCase();
+      return state.doc.records.filter(r => {
+        if (onlyPage && r.pdf_page !== state.currentPage) return false;
+        if (onlyUnv && r.verified) return false;
+        if (q) {
+          const hay = `${r.anchor_text} ${r.raw_anchor} ${r.quantity} ${r.source_token} ${r.notes} ${r.section}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+    }
+
+    function renderTable() {
+      const rows = filteredRecords();
+      const tbody = $("recordsBody");
+      tbody.innerHTML = rows.slice(0, 500).map(r => {
+        const sel = r.id === state.selectedId ? "selected" : "";
+        const st = r.verified
+          ? `<span class="status-dot st-ok">確定</span>`
+          : `<span class="status-dot st-pending">未確定</span>`;
+        const numStr = r.numeric_value !== null && r.numeric_value !== undefined ? ` (${r.numeric_value})` : "";
+        return `<tr class="rec-row ${sel}" data-id="${r.id}">
+          <td class="mono">${r.pdf_page}</td>
+          <td class="mono"><strong>${esc(r.anchor_text || r.raw_anchor)}</strong></td>
+          <td>${esc(r.quantity)}</td>
+          <td class="mono">${esc(r.source_token)}<span style="color:var(--muted);">${esc(numStr)}</span></td>
+          <td>${esc(r.unit)}</td>
+          <td style="max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted);" title="${esc(r.notes)}">${esc(r.notes)}</td>
+          <td>${st}</td>
+        </tr>`;
+      }).join("");
+
+      tbody.querySelectorAll("tr.rec-row").forEach(tr => {
+        tr.addEventListener("click", () => selectRecord(tr.getAttribute("data-id")));
+      });
+    }
+
+    function selectRecord(id) {
+      state.selectedId = id;
+      const rec = state.doc?.records.find(r => r.id === id);
+      if (rec && rec.pdf_page !== state.currentPage) {
+        state.currentPage = rec.pdf_page;
+        renderPage();
+      } else {
+        renderOverlay();
+      }
+      renderTable();
+      renderEditor();
+    }
+
+    function renderEditor() {
+      const rec = state.doc?.records.find(r => r.id === state.selectedId);
+      $("modeDragValBtn").style.display = rec ? "inline-block" : "none";
+      $("modeDragAncBtn").style.display = rec ? "inline-block" : "none";
+      if (!rec) {
+        if (state.mode !== "default") {
+          setMode("default");
+        }
+        $("editorEmpty").style.display = "block";
+        $("editorFields").style.display = "none";
+        $("editRecId").textContent = "";
+        return;
+      }
+      $("editorEmpty").style.display = "none";
+      $("editorFields").style.display = "grid";
+      $("editRecId").textContent = `(${rec.id} / ${rec.origin})`;
+      $("fPdfPage").value = rec.pdf_page;
+      $("fDocPage").value = rec.doc_page || "";
+      $("fSection").value = rec.section || "";
+      $("fAnchor").value = rec.anchor_text || "";
+      $("fRawAnchor").value = rec.raw_anchor || "";
+      $("fQuantity").value = rec.quantity || "";
+      $("fUnit").value = rec.unit || "";
+      $("fToken").value = rec.source_token || "";
+      $("fNumeric").value = rec.numeric_value ?? "";
+      $("fNotes").value = rec.notes || "";
+    }
+
+    function bindEditorField(inputId, prop, transform = (v) => v) {
+      $(inputId).addEventListener("input", () => {
+        const rec = state.doc?.records.find(r => r.id === state.selectedId);
+        if (!rec) return;
+        rec[prop] = transform($(inputId).value);
+        rec.origin = "human";
+        setDirty(true);
+        renderTable();
+      });
+    }
+
+    bindEditorField("fPdfPage", "pdf_page", (v) => Math.max(1, parseInt(v, 10) || 1));
+    bindEditorField("fDocPage", "doc_page");
+    bindEditorField("fSection", "section");
+    bindEditorField("fAnchor", "anchor_text");
+    bindEditorField("fRawAnchor", "raw_anchor");
+    bindEditorField("fQuantity", "quantity");
+    bindEditorField("fUnit", "unit");
+    bindEditorField("fToken", "source_token");
+    bindEditorField("fNumeric", "numeric_value", (v) => {
+      const t = v.trim();
+      if (!t) return null;
+      const n = Number(t);
+      return Number.isFinite(n) ? n : null;
+    });
+    bindEditorField("fNotes", "notes");
+
+    function setMode(mode) {
+      state.mode = mode;
+      $("modeDragValBtn").classList.toggle("active-mode", mode === "drag_value");
+      $("modeDragAncBtn").classList.toggle("active-mode", mode === "drag_anchor");
+      $("modeHint").textContent =
+        mode === "default" ? "枠クリックで選択 ／ ドラッグで新規追加 (LLM補完)"
+        : mode === "drag_value" ? "PDF上をドラッグして値BBoxと数値を修正 (Escで解除)"
+        : "PDF上をドラッグしてアンカーBBoxとラベルを修正 (Escで解除)";
+    }
+
+    $("modeDragValBtn").addEventListener("click", () => {
+      setMode(state.mode === "drag_value" ? "default" : "drag_value");
+    });
+    $("modeDragAncBtn").addEventListener("click", () => {
+      setMode(state.mode === "drag_anchor" ? "default" : "drag_anchor");
+    });
+
+    function svgPointFromEvent(e) {
+      const svg = $("bboxOverlay");
+      const rect = svg.getBoundingClientRect();
+      const [wPt, hPt] = currentPageSize();
+      const x = ((e.clientX - rect.left) / rect.width) * wPt;
+      const y = ((e.clientY - rect.top) / rect.height) * hPt;
+      return [Math.max(0, Math.min(wPt, x)), Math.max(0, Math.min(hPt, y))];
+    }
+
+    $("bboxOverlay").addEventListener("mousedown", (e) => {
+      if (!state.doc) return;
+      const [x, y] = svgPointFromEvent(e);
+      state.drag = { startX: x, startY: y, curX: x, curY: y };
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      if (!state.drag) return;
+      const [x, y] = svgPointFromEvent(e);
+      state.drag.curX = x;
+      state.drag.curY = y;
+      if (Math.abs(x - state.drag.startX) >= 3 || Math.abs(y - state.drag.startY) >= 3) {
+        renderOverlay();
+      }
+    });
+
+    window.addEventListener("mouseup", async () => {
+      if (!state.drag) return;
+      const d = state.drag;
+      const activeMode = state.mode;
+      state.drag = null;
+      const bbox = [
+        Math.min(d.startX, d.curX),
+        Math.min(d.startY, d.curY),
+        Math.max(d.startX, d.curX),
+        Math.max(d.startY, d.curY),
+      ];
+      if (bbox[2] - bbox[0] < 4 || bbox[3] - bbox[1] < 4) {
+        renderOverlay();
+        return;
+      }
+
+      if (activeMode === "default") {
+        const rec = createNewRecord();
+        rec.value_bbox = bbox.map(v => Math.round(v * 100) / 100);
+        renderOverlay();
+        renderTable();
+        renderEditor();
+        toast("周辺文脈からLLMで項目案を生成中...");
+        try {
+          const res = await api("/api/suggest-from-region", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              pdf_name: state.doc.source_pdf,
+              pdf_page: state.currentPage,
+              bbox,
+              use_llm: true,
+            }),
+          });
+          rec.value_bbox = res.value_bbox || rec.value_bbox;
+          if (res.source_token) rec.source_token = res.source_token;
+          if (res.numeric_value !== null && res.numeric_value !== undefined) rec.numeric_value = res.numeric_value;
+          if (res.anchor_bbox) rec.anchor_bbox = res.anchor_bbox;
+          if (res.anchor_text) rec.anchor_text = res.anchor_text;
+          if (res.raw_anchor) rec.raw_anchor = res.raw_anchor;
+          if (res.quantity) rec.quantity = res.quantity;
+          if (res.unit) rec.unit = res.unit;
+          if (res.doc_page) rec.doc_page = res.doc_page;
+          if (res.section) rec.section = res.section;
+          if (res.notes) rec.notes = res.notes;
+          rec.origin = res.llm_used ? "llm" : "human";
+          setDirty(true);
+          renderOverlay();
+          renderTable();
+          renderEditor();
+          toast(res.llm_used
+            ? `LLMが項目案を入力しました: "${rec.anchor_text || rec.source_token}"`
+            : `機械抽出で仮入力しました (${res.llm_error ? "LLM未接続" : "フォールバック"})`
+          );
+        } catch (err) {
+          toast(err.message, true);
+        }
+        return;
+      }
+
+      let rec = state.doc.records.find(r => r.id === state.selectedId);
+      if (!rec) {
+        setMode("default");
+        renderOverlay();
+        return;
+      }
+      try {
+        const res = await api("/api/extract-region", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            pdf_name: state.doc.source_pdf,
+            pdf_page: state.currentPage,
+            bbox,
+          }),
+        });
+        if (activeMode === "drag_value") {
+          rec.value_bbox = res.bbox;
+          if (res.token) rec.source_token = res.token;
+          if (res.numeric_value !== null && res.numeric_value !== undefined) {
+            rec.numeric_value = res.numeric_value;
+          }
+          toast(`値BBoxを更新: "${res.token}"`);
+        } else if (activeMode === "drag_anchor") {
+          rec.anchor_bbox = res.bbox;
+          if (res.raw_text) {
+            rec.raw_anchor = res.raw_text;
+            rec.anchor_text = res.canonical_nuclide || res.raw_text;
+          }
+          toast(`アンカーBBoxを更新: "${rec.anchor_text}"`);
+        }
+        rec.pdf_page = state.currentPage;
+        rec.origin = "human";
+        setDirty(true);
+        setMode("default");
+        renderOverlay();
+        renderTable();
+        renderEditor();
+      } catch (err) {
+        toast(err.message, true);
+        renderOverlay();
+      }
+    });
+
+    function createNewRecord() {
+      const id = `rec_${Date.now().toString(36)}`;
+      const sampleOnPage = state.doc.records.find(r => r.pdf_page === state.currentPage);
+      const rec = {
+        id,
+        pdf_page: state.currentPage,
+        doc_page: sampleOnPage?.doc_page || "",
+        section: sampleOnPage?.section || "",
+        anchor_text: "",
+        raw_anchor: "",
+        quantity: "",
+        source_token: "",
+        numeric_value: null,
+        unit: "",
+        anchor_bbox: null,
+        value_bbox: null,
+        notes: "",
+        origin: "human",
+        verified: false,
+      };
+      state.doc.records.unshift(rec);
+      state.selectedId = id;
+      setDirty(true);
+      updateProgress();
+      return rec;
+    }
+
+    $("delRecordBtn").addEventListener("click", () => {
+      if (!state.doc || !state.selectedId) return;
+      const idx = state.doc.records.findIndex(r => r.id === state.selectedId);
+      if (idx === -1) return;
+      state.doc.records.splice(idx, 1);
+      state.selectedId = state.doc.records[idx]?.id || state.doc.records[0]?.id || null;
+      setDirty(true);
+      updateProgress();
+      renderOverlay();
+      renderTable();
+      renderEditor();
+      toast("レコードを削除しました");
+    });
+
+    $("verifyBtn").addEventListener("click", () => {
+      const rec = state.doc?.records.find(r => r.id === state.selectedId);
+      if (!rec) return;
+      rec.verified = !rec.verified;
+      setDirty(true);
+      updateProgress();
+      renderTable();
+      renderEditor();
+      toast(rec.verified ? "確定しました" : "未確定に戻しました");
+    });
+
+    $("verifyPageBtn").addEventListener("click", () => {
+      if (!state.doc) return;
+      let count = 0;
+      for (const r of filteredRecords()) {
+        if (!r.verified) { r.verified = true; count++; }
+      }
+      setDirty(true);
+      updateProgress();
+      renderTable();
+      renderEditor();
+      toast(`${count}件を確定しました`);
+    });
+
+    $("prevPageBtn").addEventListener("click", () => {
+      if (!state.doc || state.currentPage <= 1) return;
+      state.currentPage--;
+      renderPage();
+      renderTable();
+    });
+
+    $("nextPageBtn").addEventListener("click", () => {
+      if (!state.doc || state.currentPage >= state.doc.total_pages) return;
+      state.currentPage++;
+      renderPage();
+      renderTable();
+    });
+
+    $("pageInput").addEventListener("change", () => {
+      if (!state.doc) return;
+      const p = Math.max(1, Math.min(state.doc.total_pages, parseInt($("pageInput").value, 10) || 1));
+      state.currentPage = p;
+      renderPage();
+      renderTable();
+    });
+
+    $("docSelect").addEventListener("change", (e) => loadDoc(e.target.value));
+    $("docCategory").addEventListener("input", () => {
+      if (!state.doc) return;
+      state.doc.category = $("docCategory").value;
+      setDirty(true);
+    });
+    $("filterPageChk").addEventListener("change", renderTable);
+    $("filterUnverifiedChk").addEventListener("change", renderTable);
+    $("searchInput").addEventListener("input", renderTable);
+
+    async function saveCurrentDoc() {
+      if (!state.doc) return;
+      const toSave = { ...state.doc };
+      delete toSave.page_sizes;
+      delete toSave.json_path;
+      const res = await api("/api/docs/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ doc: toSave }),
+      });
+      setDirty(false);
+      toast(`保存しました (${res.verified_count}/${res.record_count} 確定)`);
+    }
+
+    $("saveBtn").addEventListener("click", () => saveCurrentDoc().catch(e => toast(e.message, true)));
+    $("rebuildBtn").addEventListener("click", () => {
+      if (!state.doc) return;
+      if (confirm(`${state.doc.source_pdf} のドラフトをPDFから再抽出しますか？（現在の編集内容は上書きされます）`)) {
+        loadDoc(state.doc.source_pdf, true).catch(e => toast(e.message, true));
+      }
+    });
+
+    window.addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        saveCurrentDoc().catch(err => toast(err.message, true));
+      } else if (e.key === "Escape" && state.mode !== "default") {
+        setMode("default");
+      }
+    });
+
+    setMode("default");
+    init().catch(err => toast(err.message, true));
+  </script>
+</body>
+</html>

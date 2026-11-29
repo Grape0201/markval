@@ -1,0 +1,108 @@
+"""Data models for markval."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+MatchStatus = Literal["OK", "WARN", "NG", "UNRESOLVED"]
+
+
+class SheetInputCell(BaseModel):
+    """A constant input cell extracted from a calculation spreadsheet."""
+
+    item_id: str = Field(description="Marker ID such as #1, #2")
+    sheet_name: str
+    cell_ref: str = Field(description="Excel coordinate such as C5")
+    row_label: str = ""
+    col_label: str = ""
+    unit: str = ""
+    raw_value: float | int | str
+    numeric_value: float | None = None
+    display_text: str = ""
+    context_note: str = ""
+    fill_color: str = ""
+
+    @property
+    def combined_label(self) -> str:
+        parts = [p for p in (self.row_label, self.col_label) if p]
+        return " / ".join(parts) if parts else self.cell_ref
+
+
+class ColorGroup(BaseModel):
+    """A group of constant (data-only) cells sharing the same fill color."""
+
+    color_key: str = Field(description="Normalized fill key such as '#FFF2CC' or 'none'")
+    hex_rgb: str = ""
+    label: str = ""
+    count: int = 0
+    samples: list[str] = Field(default_factory=list)
+
+
+class PdfCandidate(BaseModel):
+    """A candidate source location in a reference PDF."""
+
+    cand_id: str
+    pdf_name: str
+    pdf_path: str
+    pdf_page: int = Field(description="1-based PDF page number")
+    doc_page: str = ""
+    section_hint: str = ""
+    anchor_text: str = ""
+    matched_token: str = ""
+    line_snippet: str = ""
+    numeric_value: float | None = None
+    match_kind: str = ""
+    rel_error: float | None = None
+
+
+class EvidenceRow(BaseModel):
+    """One row of the evidence summary table (3_evidence_table.xlsx)."""
+
+    item_id: str
+    sheet_name: str
+    cell_ref: str
+    item_label: str
+    sheet_value: float | int | str
+    unit: str = ""
+    source_pdf: str = ""
+    pdf_page: int | None = None
+    doc_page: str = ""
+    anchor_text: str = ""
+    source_value_text: str = ""
+    status: MatchStatus = "UNRESOLVED"
+    notes: str = ""
+
+
+class CuratedRecord(BaseModel):
+    """One curated reference entry stored in a per-literature JSON library."""
+
+    id: str
+    pdf_page: int = Field(description="1-based PDF page number")
+    doc_page: str = ""
+    section: str = ""
+    anchor_text: str = ""
+    raw_anchor: str = ""
+    quantity: str = ""
+    source_token: str = ""
+    numeric_value: float | None = None
+    unit: str = ""
+    anchor_bbox: list[float] | None = None  # [x0, y0, x1, y1] in PDF pt
+    value_bbox: list[float] | None = None  # [x0, y0, x1, y1] in PDF pt
+    notes: str = ""  # Disambiguation / usage notes for LLM & human auditors
+    origin: Literal["auto", "llm", "human"] = "auto"
+    verified: bool = False
+
+
+class SourceLibraryDoc(BaseModel):
+    """Per-literature curated JSON library file."""
+
+    schema_version: int = 1
+    source_pdf: str
+    pdf_path: str = ""
+    pdf_sha256: str = ""
+    total_pages: int = 0
+    category: str = ""
+    records: list[CuratedRecord] = Field(default_factory=list)
+

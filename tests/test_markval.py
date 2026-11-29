@@ -1,0 +1,400 @@
+"""Automated unit & integration tests for markval using synthetic PDFs."""
+
+from __future__ import annotations
+
+import threading
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import httpx
+import openpyxl
+import pymupdf as fitz
+import pytest
+from openpyxl.styles import PatternFill
+
+import markval.local_llm as llm_mod
+from markval.excel_table import read_evidence_table, write_evidence_table
+from markval.highlighter import render_all_deliverables
+from markval.library import (
+    load_all_libraries,
+    load_library_doc,
+    save_library_doc,
+    search_libraries_for_cell,
+)
+from markval.local_llm import _verify_numeric_status, deterministic_fallback_row
+from markval.models import CuratedRecord, EvidenceRow, SheetInputCell
+from markval.pdf_search import (
+    PdfCorpusIndex,
+    canonical_nuclide,
+    extract_anchors_from_label,
+    locate_evidence_rect,
+    parse_pdf_number,
+)
+from markval.sheet_inspector import (
+    dump_workbook_context,
+    group_dataonly_cells_by_color,
+    inspect_workbook,
+)
+from markval.studio_server import StudioState, make_studio_handler
+
+
+def _make_sample_p107_pdf(path: Path) -> Path:
+    doc = fitz.open()
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_text((280, 50), "52")
+    p1.insert_text((72, 120), "Co-56   77.2 d   1.00")
+    p1.insert_text((72, 220), "Co-60   5.2713 y   1.00")
+
+    p2 = doc.new_page(width=595, height=842)
+    p2.insert_text((280, 50), "54")
+    p2.insert_text((72, 140), "Cs-137   30.1671 y   9.4399E-01")
+    doc.save(path)
+    doc.close()
+    return path
+
+
+def _make_sample_suryo_pdf(path: Path) -> Path:
+    doc = fitz.open()
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_text((72, 100), "60Co   1e5 Bq   10 Bq/g")
+    p1.insert_text((72, 140), "137Cs  1e4 Bq   10 Bq/g")
+    p1.insert_text((280, 800), "12")
+    doc.save(path)
+    doc.close()
+    return path
+
+
+@pytest.fixture()
+def sample_p107_pdf(tmp_path: Path) -> Path:
+    return _make_sample_p107_pdf(tmp_path / "P107_sample.pdf")
+
+
+def test_parse_pdf_number_variants() -> None:
+    # Figure dash U+2012, fullwidth minus, trailing footnote asterisk, and regulatory 'a×10b' notation
+    assert parse_pdf_number("9.4399E‒01") == pytest.approx(0.94399)
+    assert parse_pdf_number("5.450E－07＊") == pytest.approx(5.45e-7)
+    assert parse_pdf_number("1×105") == pytest.approx(1e5)
+    assert parse_pdf_number("7.0×10－7") == pytest.approx(7.0e-7)
+    assert parse_pdf_number("1×10⁴") == pytest.approx(1e4)
+    assert parse_pdf_number("<E‒04") is None
+    assert extract_anchors_from_label("137Cs (セシウム)") == ["Cs-137"]
+    assert extract_anchors_from_label("Co-60 代表γ線 | 1.33 MeV | AP") == ["Co-60", "1.33"]
+    assert canonical_nuclide("60Co") == "Co-60"
+    assert canonical_nuclide("137ｍBa") == "Ba-137m"
+    assert canonical_nuclide("241Aｍ") == "Am-241"
+    assert canonical_nuclide("コバルト60") == "Co-60"
+    assert canonical_nuclide("Gy") is None
+
+
+def test_reverse_lookup_scientific_and_doc_page(sample_p107_pdf: Path) -> None:
+    idx = PdfCorpusIndex([sample_p107_pdf])
+    cell = SheetInputCell(
+        item_id="#1",
+        sheet_name="Sheet1",
+        cell_ref="F8",
+        row_label="Cs-137",
+        col_label="分岐比",
+        raw_value=0.94399,
+        numeric_value=0.94399,
+    )
+    cands = idx.find_candidates_for_cell(cell)
+    assert cands, "Should find candidate for Cs-137 0.94399"
+    top = cands[0]
+    assert top.pdf_page == 2
+    assert top.doc_page == "54"
+    assert top.matched_token == "9.4399E-01"
+
+
+def test_anchor_disambiguates_common_value_on_dense_page(sample_p107_pdf: Path) -> None:
+    with fitz.open(sample_p107_pdf) as doc:
+        page = doc[0]
+        val_rect, anchor_rect = locate_evidence_rect(page, "Co-60", "1.00")
+    assert val_rect is not None and anchor_rect is not None
+    # Co-60 is at y=220, Co-56 is at y=120
+    assert anchor_rect.y0 >= 200.0
+    assert val_rect.y0 >= 200.0
+
+
+def test_typo_detection_guardrail() -> None:
+    cell = SheetInputCell(
+        item_id="#6",
+        sheet_name="Sheet1",
+        cell_ref="D12",
+        row_label="Ir-192",
+        col_label="半減期",
+        unit="d",
+        raw_value=73.872,
+        numeric_value=73.872,
+    )
+    status = _verify_numeric_status(cell, "73.827", "OK")
+    assert status in ("WARN", "NG")
+
+
+def test_roundtrip_excel_and_libreoffice_color_probe(tmp_path: Path, sample_p107_pdf: Path) -> None:
+    calc_xlsx = tmp_path / "calc.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "テスト計算"
+    ws["A1"] = "核種"
+    ws["B1"] = "半減期 (y)"
+    ws["C1"] = "分岐比"
+    ws["D1"] = "減衰計算"
+    ws["A2"] = "Co-60"
+    ws["B2"] = 5.2713
+    ws["C2"] = 1.00
+    ws["D2"] = "=B2*C2"
+    ws["A3"] = "Cs-137"
+    ws["B3"] = 30.1671
+    ws["C3"] = 0.94399
+    ws["D3"] = "=B3*C3"
+    wb.save(calc_xlsx)
+
+    cells = inspect_workbook(calc_xlsx)
+    refs = [c.cell_ref for c in cells]
+    assert refs == ["B2", "C2", "B3", "C3"]
+    assert all(c.row_label == "" and c.col_label == "" for c in cells)
+
+    ctx_map = {
+        "B2": ("Co-60", "半減期", "y"),
+        "C2": ("Co-60", "分岐比", ""),
+        "B3": ("Cs-137", "半減期", "y"),
+        "C3": ("Cs-137", "分岐比", ""),
+    }
+    cells = [
+        c.model_copy(
+            update={
+                "row_label": ctx_map[c.cell_ref][0],
+                "col_label": ctx_map[c.cell_ref][1],
+                "unit": ctx_map[c.cell_ref][2],
+            }
+        )
+        for c in cells
+    ]
+
+    idx = PdfCorpusIndex([sample_p107_pdf])
+    rows: list[EvidenceRow] = [
+        deterministic_fallback_row(c, idx.find_candidates_for_cell(c)) for c in cells
+    ]
+    table_path = write_evidence_table(rows, tmp_path / "3_evidence_table.xlsx")
+    loaded_rows = read_evidence_table(table_path)
+    assert len(loaded_rows) == 4
+    assert loaded_rows[0].pdf_page == 1
+    assert loaded_rows[2].pdf_page == 2
+
+    out_dir = tmp_path / "output"
+    summary = render_all_deliverables(calc_xlsx, loaded_rows, [sample_p107_pdf], out_dir)
+    assert summary.marked_sheet_pdf is not None and summary.marked_sheet_pdf.exists()
+    assert summary.sheet_marks_placed == 4
+    assert summary.source_marks_placed == 4
+    assert len(summary.marked_excerpt_pdfs) == 1
+    assert not summary.warnings
+
+
+def test_multisource_lookup_and_render(tmp_path: Path, sample_p107_pdf: Path) -> None:
+    suryo_pdf = _make_sample_suryo_pdf(tmp_path / "suryo_sample.pdf")
+
+    calc_xlsx = tmp_path / "multi_calc.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "計算"
+    yellow = PatternFill(fill_type="solid", start_color="FFF2CC", end_color="FFF2CC")
+    ws["A1"] = "核種"
+    ws["B1"] = "半減期 (y)"
+    ws["C1"] = "下限数量 (Bq)"
+    ws["A2"] = "Co-60"
+    ws["B2"] = 5.2713
+    ws["B2"].fill = yellow
+    ws["C2"] = 1.0e5
+    ws["C2"].fill = yellow
+    wb.save(calc_xlsx)
+
+    cells = inspect_workbook(calc_xlsx, fill_colors=["#FFF2CC"])
+    assert len(cells) == 2
+    ctx_map = {
+        "B2": ("Co-60", "半減期", "y"),
+        "C2": ("Co-60", "下限数量", "Bq"),
+    }
+    cells = [
+        c.model_copy(
+            update={
+                "row_label": ctx_map[c.cell_ref][0],
+                "col_label": ctx_map[c.cell_ref][1],
+                "unit": ctx_map[c.cell_ref][2],
+            }
+        )
+        for c in cells
+    ]
+
+    corpus = PdfCorpusIndex([sample_p107_pdf, suryo_pdf])
+    rows = [deterministic_fallback_row(c, corpus.find_candidates_for_cell(c)) for c in cells]
+    assert rows[0].source_pdf == "P107_sample.pdf"
+    assert rows[1].source_pdf == "suryo_sample.pdf"
+
+    out_dir = tmp_path / "out_multi"
+    summary = render_all_deliverables(
+        calc_xlsx, rows, [sample_p107_pdf, suryo_pdf], out_dir, with_previews=False
+    )
+    assert summary.sheet_marks_placed == 2
+    assert summary.source_marks_placed == 2
+    assert len(summary.marked_source_pdfs) == 2
+    assert len(summary.marked_excerpt_pdfs) == 2
+    assert not summary.warnings
+
+
+def test_curated_library_and_studio_server(tmp_path: Path) -> None:
+    suryo_pdf = _make_sample_suryo_pdf(tmp_path / "suryo_sample.pdf")
+    lib_dir = tmp_path / "library"
+
+    doc = load_library_doc(suryo_pdf, lib_dir=lib_dir, auto_create=True)
+    assert doc is not None
+    assert (lib_dir / "suryo_sample.json").exists()
+
+    doc.records.insert(
+        0,
+        CuratedRecord(
+            id="rec_custom_1",
+            pdf_page=1,
+            doc_page="p.12",
+            section="別表第一",
+            anchor_text="Co-60",
+            raw_anchor="60Co",
+            quantity="下限数量",
+            source_token="1e5",
+            numeric_value=100000.0,
+            unit="Bq",
+            value_bbox=[70.0, 85.0, 180.0, 110.0],
+            notes="固体・密封でない場合の一般値として優先採用",
+            origin="human",
+            verified=True,
+        ),
+    )
+    save_library_doc(doc, lib_dir=lib_dir)
+
+    libs = load_all_libraries(lib_dir)
+    assert "suryo_sample.pdf" in libs
+    cell = SheetInputCell(
+        item_id="#1",
+        sheet_name="Sheet1",
+        cell_ref="G8",
+        row_label="60Co",
+        col_label="下限数量",
+        unit="Bq",
+        raw_value=100000,
+        numeric_value=100000.0,
+    )
+    cands = search_libraries_for_cell(cell, libs)
+    assert cands
+    assert "[確定済み]" in cands[0].line_snippet
+    assert "固体・密封でない場合の一般値として優先採用" in cands[0].line_snippet
+
+    state = StudioState([suryo_pdf], lib_dir=lib_dir)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_studio_handler(state))
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        r_html = httpx.get(f"{base}/")
+        assert r_html.status_code == 200
+        assert "markval studio" in r_html.text
+
+        r_docs = httpx.get(f"{base}/api/docs").json()
+        assert len(r_docs["docs"]) == 1
+        assert r_docs["docs"][0]["has_json"] is True
+
+        r_load = httpx.post(f"{base}/api/docs/load", json={"pdf_name": "suryo_sample.pdf"}).json()
+        assert r_load["source_pdf"] == "suryo_sample.pdf"
+        assert len(r_load["page_sizes"]) == r_load["total_pages"]
+
+        r_img = httpx.get(f"{base}/api/page-image?pdf=suryo_sample.pdf&page=1&dpi=72")
+        assert r_img.status_code == 200
+        assert r_img.headers["content-type"] == "image/png"
+
+        r_reg = httpx.post(
+            f"{base}/api/extract-region",
+            json={"pdf_name": "suryo_sample.pdf", "pdf_page": 1, "bbox": [0, 0, 500, 200]},
+        ).json()
+        assert "raw_text" in r_reg and len(r_reg["bbox"]) == 4
+
+        r_sug = httpx.post(
+            f"{base}/api/suggest-from-region",
+            json={"pdf_name": "suryo_sample.pdf", "pdf_page": 1, "bbox": [60, 80, 300, 120], "use_llm": False},
+        ).json()
+        assert len(r_sug["value_bbox"]) == 4
+        assert r_sug["llm_used"] is False
+
+        r_load.pop("page_sizes", None)
+        r_load.pop("json_path", None)
+        r_save = httpx.post(f"{base}/api/docs/save", json={"doc": r_load}).json()
+        assert r_save["ok"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_color_grouping_selector_and_llm_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    xlsx_path = tmp_path / "freeform.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "自由レイアウト"
+    yellow = PatternFill(fill_type="solid", start_color="FFF2CC", end_color="FFF2CC")
+    blue = PatternFill(fill_type="solid", start_color="D9E1F2", end_color="D9E1F2")
+
+    ws["A1"] = "【遮蔽計算パラメータ】"
+    ws["B2"] = "Co-60 半減期"
+    ws["C2"] = 5.2713
+    ws["C2"].fill = yellow
+    ws["D2"] = "y"
+    ws["E2"] = "ICRP Pub.107"
+
+    ws["B4"] = "仮定距離"
+    ws["C4"] = 100.0
+    ws["C4"].fill = blue
+    ws["D4"] = "cm"
+
+    ws["B5"] = "参照値"
+    ws["C5"] = 1.0
+    ws["C6"] = "=C2*C4"
+    ws["C6"].fill = yellow
+    wb.save(xlsx_path)
+
+    groups = group_dataonly_cells_by_color(xlsx_path)
+    by_key = {g.color_key: g for g in groups}
+    assert by_key["#FFF2CC"].count == 1
+    assert by_key["#D9E1F2"].count == 1
+    assert by_key["none"].count == 1
+
+    selected = inspect_workbook(xlsx_path, fill_colors=["C2"])
+    assert len(selected) == 1
+    assert selected[0].cell_ref == "C2"
+    assert selected[0].fill_color == "#FFF2CC"
+    assert selected[0].row_label == ""
+
+    dump = dump_workbook_context(xlsx_path, selected)
+    assert "[#1]" in dump
+    assert "ICRP Pub.107" in dump
+
+    def fake_llm(prompt: str, **kwargs: object) -> dict:
+        assert "[#1]" in prompt
+        return {
+            "contexts": [
+                {
+                    "item_id": "#1",
+                    "row_label": "Co-60",
+                    "col_label": "半減期",
+                    "unit": "y",
+                    "context_note": "ICRP Pub.107",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(llm_mod, "_call_local_llm", fake_llm)
+    enriched = llm_mod.extract_context_with_llm(dump, selected)
+    assert len(enriched) == 1
+    assert enriched[0].row_label == "Co-60"
+    assert enriched[0].col_label == "半減期"
+    assert enriched[0].unit == "y"
+    assert enriched[0].context_note == "ICRP Pub.107"
