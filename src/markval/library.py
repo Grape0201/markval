@@ -3,19 +3,29 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
 
 import pymupdf as fitz
 
-from .models import CuratedRecord, PdfCandidate, SheetInputCell, SourceLibraryDoc
-from .pdf_search import (
-    PdfCorpusIndex,
+from .models import (
+    CuratedRecord,
+    PdfCandidate,
+    SheetInputCell,
+    SourceLibraryDoc,
+    dedupe_candidates,
+)
+from .pdf_search import LineEntry, PdfCorpusIndex
+from .text_utils import (
+    COMMON_UNANCHORED_NUMBERS,
     canonical_nuclide,
     extract_anchors_from_label,
+    match_numeric_with_scales,
     normalize_compact,
 )
 
 DEFAULT_LIB_DIR = Path("library")
+_logger = logging.getLogger(__name__)
 
 
 def library_json_path(pdf_name_or_path: str | Path, lib_dir: str | Path = DEFAULT_LIB_DIR) -> Path:
@@ -48,6 +58,27 @@ def _rect_to_list(rect: fitz.Rect | None) -> list[float] | None:
     return [round(rect.x0, 2), round(rect.y0, 2), round(rect.x1, 2), round(rect.y1, 2)]
 
 
+def _detect_row_anchor(
+    line: LineEntry,
+    l_idx: int,
+    category: str,
+    last_nuc: tuple[int, str, str, fitz.Rect] | None,
+) -> tuple[str, str, fitz.Rect | None, tuple[int, str, str, fitz.Rect] | None]:
+    for w in line.words[:3]:
+        nuc = canonical_nuclide(w.norm)
+        if nuc is not None:
+            return nuc, w.norm, w.rect, (l_idx, nuc, w.norm, w.rect)
+
+    w0 = line.words[0]
+    if w0.num is not None and "116" in category:
+        return w0.norm, w0.norm, w0.rect, last_nuc
+    if last_nuc is not None and 0 < l_idx - last_nuc[0] <= 3:
+        return last_nuc[1], last_nuc[2], last_nuc[3], last_nuc
+    if w0.num is None and len(w0.norm) >= 2:
+        return w0.norm, w0.norm, w0.rect, last_nuc
+    return "", "", None, last_nuc
+
+
 def build_library_draft(pdf_path: str | Path) -> SourceLibraryDoc:
     """Mechanically extract an initial curated library draft from a reference PDF."""
     path = Path(pdf_path).resolve()
@@ -60,45 +91,15 @@ def build_library_draft(pdf_path: str | Path) -> SourceLibraryDoc:
     rec_seq = 1
 
     for pg in pages:
-        # Track active nuclide anchor across up to 3 lines for daughter-nuclide blocks
         last_nuc: tuple[int, str, str, fitz.Rect] | None = None
-
         for l_idx, line in enumerate(pg.lines):
             if not line.words:
                 continue
 
-            # Detect row anchor on this line
-            row_anchor = ""
-            raw_anchor = ""
-            anchor_rect: fitz.Rect | None = None
-
-            for w in line.words[:3]:
-                nuc = canonical_nuclide(w.norm)
-                if nuc is not None:
-                    row_anchor = nuc
-                    raw_anchor = w.norm
-                    anchor_rect = w.rect
-                    last_nuc = (l_idx, row_anchor, raw_anchor, w.rect)
-                    break
-
-            if not row_anchor:
-                w0 = line.words[0]
-                if w0.num is not None and "116" in category:
-                    row_anchor = w0.norm
-                    raw_anchor = w0.norm
-                    anchor_rect = w0.rect
-                elif last_nuc is not None and 0 < l_idx - last_nuc[0] <= 3:
-                    row_anchor = last_nuc[1]
-                    raw_anchor = last_nuc[2]
-                    anchor_rect = last_nuc[3]
-                elif w0.num is None and len(w0.norm) >= 2:
-                    row_anchor = w0.norm
-                    raw_anchor = w0.norm
-                    anchor_rect = w0.rect
-
-            line_nums = [ws for ws in pg.num_spans if ws.line_idx == l_idx]
-            for ws in line_nums:
-                # Skip row's own energy key token as a value
+            row_anchor, raw_anchor, anchor_rect, last_nuc = _detect_row_anchor(line, l_idx, category, last_nuc)
+            for ws in pg.num_spans:
+                if ws.line_idx != l_idx:
+                    continue
                 if anchor_rect is not None and ws.rect == anchor_rect:
                     continue
                 records.append(
@@ -109,13 +110,10 @@ def build_library_draft(pdf_path: str | Path) -> SourceLibraryDoc:
                         section=pg.section_hint,
                         anchor_text=row_anchor,
                         raw_anchor=raw_anchor,
-                        quantity="",
                         source_token=ws.norm,
                         numeric_value=ws.num,
-                        unit="",
                         anchor_bbox=_rect_to_list(anchor_rect),
                         value_bbox=_rect_to_list(ws.rect),
-                        notes="",
                         origin="auto",
                         verified=False,
                     )
@@ -165,9 +163,7 @@ def load_all_libraries(lib_dir: str | Path = DEFAULT_LIB_DIR) -> dict[str, Sourc
             doc = SourceLibraryDoc.model_validate_json(p.read_text(encoding="utf-8"))
             out[doc.source_pdf] = doc
         except (OSError, ValueError) as exc:
-            import logging
-
-            logging.getLogger(__name__).warning("Skipping invalid library file %s: %s", p, exc)
+            _logger.warning("Skipping invalid library file %s: %s", p, exc)
     return out
 
 
@@ -183,61 +179,37 @@ def search_libraries_for_cell(
     cell_ctx = f"{cell.row_label} {cell.col_label} {cell.context_note}"
     ctx_cmp = normalize_compact(cell_ctx)
     anchors = extract_anchors_from_label(cell_ctx)
-    anchor_nucs = {canonical_nuclide(a) for a in anchors if canonical_nuclide(a)}
+    anchor_nucs = {nuc for a in anchors if (nuc := canonical_nuclide(a))}
     anchor_cmps = {normalize_compact(a) for a in anchors}
     target_num = cell.numeric_value
     u_cmp = normalize_compact(f"{cell.unit} {cell.col_label}")
 
-    scales: list[tuple[float, str]] = [
-        (1.0, ""),
-        (0.01, "%→ratio"),
-        (100.0, "ratio→%"),
-        (1000.0, "MeV→keV/k→base"),
-        (0.001, "keV→MeV/base→k"),
-        (1e-6, "base→M"),
-        (1e6, "M→base"),
-        (1e-9, "base→G"),
-        (1e9, "G→base"),
-    ]
-
     scored: list[tuple[float, PdfCandidate]] = []
     for pdf_name, doc in libs.items():
-        cat_cmp = normalize_compact(f"{doc.category} {Path(pdf_name).stem}")
-        src_bonus = 40.0 if (cat_cmp and any(tok in ctx_cmp for tok in (normalize_compact(Path(pdf_name).stem), normalize_compact(doc.category)) if len(tok) >= 3)) else 0.0
+        hint_tokens = (normalize_compact(Path(pdf_name).stem), normalize_compact(doc.category))
+        src_bonus = 40.0 if any(len(tok) >= 3 and tok in ctx_cmp for tok in hint_tokens) else 0.0
 
         for rec in doc.records:
             rec_nuc = canonical_nuclide(rec.anchor_text) or canonical_nuclide(rec.raw_anchor)
             rec_anc_cmp = normalize_compact(rec.anchor_text)
-            anchor_hit = bool(
-                (rec_nuc and rec_nuc in anchor_nucs)
-                or (rec_anc_cmp and rec_anc_cmp in anchor_cmps)
-            )
+            anchor_hit = bool((rec_nuc and rec_nuc in anchor_nucs) or (rec_anc_cmp and rec_anc_cmp in anchor_cmps))
 
-            best_rel: float | None = None
-            scale_tag = ""
-            if target_num is not None and rec.numeric_value is not None:
-                for mult, s_tag in scales:
-                    denom = max(abs(target_num), 1e-30)
-                    rel = abs(rec.numeric_value * mult - target_num) / denom
-                    if rel <= 0.015 and (best_rel is None or rel < best_rel):
-                        best_rel = rel
-                        scale_tag = s_tag
+            matched = (
+                match_numeric_with_scales(rec.numeric_value, target_num)
+                if target_num is not None and rec.numeric_value is not None
+                else None
+            )
+            best_rel, scale_tag = matched if matched is not None else (None, "")
 
             if not anchor_hit and best_rel is None:
                 continue
-            if not anchor_hit and anchors and rec.numeric_value in (0.0, 1.0, 2.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6, 1e7):
+            if not anchor_hit and anchors and rec.numeric_value in COMMON_UNANCHORED_NUMBERS:
                 continue
 
-            score = src_bonus
-            if rec.verified:
-                score += 35.0
-            if anchor_hit:
-                score += 190.0
+            score = src_bonus + (35.0 if rec.verified else 0.0) + (190.0 if anchor_hit else 0.0)
             if best_rel is not None:
                 is_exact = best_rel <= 1e-4
-                score += (125.0 if is_exact else 100.0) - best_rel * 500.0
-                if scale_tag:
-                    score -= 15.0
+                score += (125.0 if is_exact else 100.0) - best_rel * 500.0 - (15.0 if scale_tag else 0.0)
                 kind = ("anchor+" if anchor_hit else "") + ("exact_num" if is_exact else "approx_num")
                 if scale_tag:
                     kind = f"{kind}({scale_tag})"
@@ -260,7 +232,6 @@ def search_libraries_for_cell(
                 parts.append("[確定済み]")
             if rec.notes:
                 parts.append(f"[備考: {rec.notes}]")
-            snippet = " | ".join(p for p in parts if p)
 
             scored.append(
                 (
@@ -274,7 +245,7 @@ def search_libraries_for_cell(
                         section_hint=rec.section,
                         anchor_text=rec.anchor_text or rec.raw_anchor,
                         matched_token=rec.source_token,
-                        line_snippet=snippet[:280],
+                        line_snippet=" | ".join(p for p in parts if p)[:280],
                         numeric_value=rec.numeric_value,
                         match_kind=kind,
                         rel_error=round(best_rel, 6) if best_rel is not None else None,
@@ -283,15 +254,4 @@ def search_libraries_for_cell(
             )
 
     scored.sort(key=lambda item: item[0], reverse=True)
-    out: list[PdfCandidate] = []
-    seen: set[tuple[str, int, str, str]] = set()
-    for _, cand in scored:
-        k = (cand.pdf_name, cand.pdf_page, cand.anchor_text, cand.matched_token)
-        if k in seen:
-            continue
-        seen.add(k)
-        cand.cand_id = f"C{len(out) + 1}"
-        out.append(cand)
-        if len(out) >= max_results:
-            break
-    return out
+    return dedupe_candidates([cand for _, cand in scored], max_results)

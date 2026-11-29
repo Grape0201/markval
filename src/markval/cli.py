@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Annotated
+
+import typer
 
 from .excel_table import read_evidence_table, write_evidence_table
 from .highlighter import render_all_deliverables
@@ -23,6 +25,7 @@ from .models import (
     PdfCandidate,
     SheetInputCell,
     SourceLibraryDoc,
+    dedupe_candidates,
 )
 from .pdf_search import PdfCorpusIndex
 from .sheet_inspector import (
@@ -31,6 +34,37 @@ from .sheet_inspector import (
     inspect_workbook,
 )
 from .studio_server import run_studio_server
+
+app = typer.Typer(
+    name="markval",
+    help="Spreadsheet & Source PDF Verification Highlighter",
+    no_args_is_help=True,
+)
+
+ColorOpt = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--color",
+        help="Target fill color key (e.g. '#FFF2CC', 'none') or sample cell ref (e.g. 'C5', 'Sheet1!C5'). Repeatable.",
+    ),
+]
+SelectColorOpt = Annotated[
+    bool,
+    typer.Option("--select-color", help="Interactively choose target fill colors"),
+]
+AllColorsOpt = Annotated[
+    bool,
+    typer.Option("--all-colors", help="Include all data-only numeric cells without prompting"),
+]
+JsonOpt = Annotated[bool, typer.Option("--json", help="Output as JSON")]
+LibDirOpt = Annotated[
+    str,
+    typer.Option("--lib-dir", help="Directory for per-literature JSON files"),
+]
+
+
+def _print_json(data: object) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def _print_color_groups(groups: list[ColorGroup]) -> None:
@@ -61,42 +95,22 @@ def _select_colors_interactively(groups: list[ColorGroup]) -> list[str] | None:
     return selected or None
 
 
-def _extract_target_cells(args: argparse.Namespace) -> list[SheetInputCell]:
-    fill_colors: list[str] | None = getattr(args, "color", None) or None
-    all_colors: bool = bool(getattr(args, "all_colors", False))
-    select_color: bool = bool(getattr(args, "select_color", False))
-
+def _extract_target_cells(
+    xlsx: str,
+    *,
+    color: list[str] | None = None,
+    select_color: bool = False,
+    all_colors: bool = False,
+    json_out: bool = False,
+) -> list[SheetInputCell]:
+    fill_colors: list[str] | None = color or None
     if fill_colors is None and not all_colors:
         is_tty = sys.stdin.isatty() and sys.stdout.isatty()
-        if select_color or (is_tty and not getattr(args, "json", False)):
-            groups = group_dataonly_cells_by_color(args.xlsx)
+        if select_color or (is_tty and not json_out):
+            groups = group_dataonly_cells_by_color(xlsx)
             if select_color or len(groups) > 1:
                 fill_colors = _select_colors_interactively(groups)
-
-    return inspect_workbook(args.xlsx, fill_colors=fill_colors)
-
-
-def _cmd_colors(args: argparse.Namespace) -> int:
-    groups = group_dataonly_cells_by_color(args.xlsx)
-    if args.json:
-        print(json.dumps([g.model_dump() for g in groups], ensure_ascii=False, indent=2))
-    else:
-        _print_color_groups(groups)
-    return 0
-
-
-def _cmd_inspect(args: argparse.Namespace) -> int:
-    cells = _extract_target_cells(args)
-    if args.json:
-        print(json.dumps([c.model_dump() for c in cells], ensure_ascii=False, indent=2))
-    else:
-        print(f"Extracted {len(cells)} data-only numeric cells from {args.xlsx}:")
-        for c in cells:
-            color_tag = f"[{c.fill_color}]" if c.fill_color else ""
-            print(
-                f"  {c.item_id}\t{c.sheet_name}!{c.cell_ref}\t{color_tag}\t= {c.raw_value}"
-            )
-    return 0
+    return inspect_workbook(xlsx, fill_colors=fill_colors)
 
 
 def _load_relevant_libraries(pdfs: list[str], lib_dir: str | Path) -> dict[str, SourceLibraryDoc]:
@@ -115,107 +129,7 @@ def _find_combined_candidates(
 ) -> list[PdfCandidate]:
     lib_cands = search_libraries_for_cell(cell, libs, max_results=top_k) if libs else []
     raw_cands = index.find_candidates_for_cell(cell, max_results=top_k)
-    merged: list[PdfCandidate] = []
-    seen: set[tuple[str, int, str, str]] = set()
-    for c in [*lib_cands, *raw_cands]:
-        k = (c.pdf_name, c.pdf_page, c.anchor_text, c.matched_token)
-        if k in seen:
-            continue
-        seen.add(k)
-        merged.append(c.model_copy(update={"cand_id": f"C{len(merged) + 1}"}))
-        if len(merged) >= top_k:
-            break
-    return merged
-
-
-def _cmd_candidates(args: argparse.Namespace) -> int:
-    """One-shot compact digest of all sheet input cells + top PDF candidates (ideal for Pi/OpenCode SKILL)."""
-    cells = _extract_target_cells(args)
-    index = PdfCorpusIndex(args.pdfs)
-    libs = _load_relevant_libraries(args.pdfs, args.lib_dir)
-    payload = []
-    for cell in cells:
-        cands = _find_combined_candidates(cell, index, libs, max(args.top_k, 1))
-        if args.json:
-            payload.append({"cell": cell.model_dump(), "candidates": [c.model_dump() for c in cands]})
-        else:
-            print(
-                f"{cell.item_id} | {cell.sheet_name}!{cell.cell_ref} | {cell.combined_label} | val={cell.raw_value} {cell.unit}"
-                + (f" | note={cell.context_note}" if cell.context_note else "")
-            )
-            if not cands:
-                print("    (no candidates)")
-            for c in cands:
-                print(
-                    f"    {c.cand_id}: {c.pdf_name} pdf_p={c.pdf_page} doc_p={c.doc_page} [{c.match_kind}] "
-                    f"anchor={c.anchor_text!r} token={c.matched_token!r} :: {c.line_snippet}"
-                )
-    if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-    return 0
-
-
-def _cmd_search(args: argparse.Namespace) -> int:
-    index = PdfCorpusIndex(args.pdfs)
-    cands = index.search_query(query=args.query or "", value=args.value, max_results=args.top_k)
-    if args.json:
-        print(json.dumps([c.model_dump() for c in cands], ensure_ascii=False, indent=2))
-    else:
-        for c in cands:
-            print(
-                f"{c.cand_id}: {c.pdf_name} pdf_p={c.pdf_page} (doc_p={c.doc_page} {c.section_hint}) "
-                f"[{c.match_kind}] anchor={c.anchor_text!r} token={c.matched_token!r}\n    {c.line_snippet}"
-            )
-    return 0
-
-
-def _cmd_write_table(args: argparse.Namespace) -> int:
-    """Create or update 3_evidence_table.xlsx from deterministic candidates + optional agent JSON overrides."""
-    cells = _extract_target_cells(args)
-    index = PdfCorpusIndex(args.pdfs)
-    libs = _load_relevant_libraries(args.pdfs, args.lib_dir)
-    base_rows: dict[str, EvidenceRow] = {}
-    for cell in cells:
-        cands = _find_combined_candidates(cell, index, libs, 5)
-        base_rows[cell.item_id] = deterministic_fallback_row(cell, cands)
-
-    if args.decisions_json:
-        raw_data = json.loads(Path(args.decisions_json).read_text(encoding="utf-8"))
-        items = raw_data["decisions"] if isinstance(raw_data, dict) and "decisions" in raw_data else raw_data
-        for ov in items:
-            iid = str(ov.get("item_id") or "").strip()
-            if iid in base_rows:
-                merged = base_rows[iid].model_dump()
-                for k, v in ov.items():
-                    if k in merged and v is not None:
-                        merged[k] = v
-                base_rows[iid] = EvidenceRow(**merged)
-            else:
-                base_rows[iid] = EvidenceRow(**ov)
-
-    ordered = list(base_rows.values())
-    out_path = write_evidence_table(ordered, args.out_table)
-    print(f"Wrote {len(ordered)} evidence rows -> {out_path}")
-    for r in ordered:
-        print(f"  {r.item_id}\t[{r.status}]\t{r.sheet_name}!{r.cell_ref}\t{r.item_label}\t<- {r.source_pdf} p.{r.pdf_page} ({r.anchor_text}: {r.source_value_text})")
-    return 0
-
-
-def _cmd_match(args: argparse.Namespace) -> int:
-    cells = _extract_target_cells(args)
-    if cells:
-        sheet_dump = dump_workbook_context(args.xlsx, cells)
-        cells = extract_context_with_llm(sheet_dump, cells, model=args.model, base_url=args.base_url)
-    index = PdfCorpusIndex(args.pdfs)
-    libs = _load_relevant_libraries(args.pdfs, args.lib_dir)
-    pairs = [(cell, _find_combined_candidates(cell, index, libs, args.top_k)) for cell in cells]
-    rows = match_cells_with_local_llm(pairs, model=args.model, base_url=args.base_url)
-    out_dir = Path(args.out_dir)
-    table_path = write_evidence_table(rows, out_dir / "3_evidence_table.xlsx")
-    print(f"Matched {len(rows)} items with model '{args.model}' -> {table_path}")
-    for r in rows:
-        print(f"  {r.item_id}\t[{r.status}]\t{r.item_label} ({r.sheet_value}) -> {r.source_pdf} p.{r.pdf_page} [{r.anchor_text}: {r.source_value_text}] {r.notes}")
-    return 0
+    return dedupe_candidates([*lib_cands, *raw_cands], top_k)
 
 
 def _resolve_source_pdfs(rows: list[EvidenceRow], explicit_pdfs: list[str], search_dir: Path) -> list[Path]:
@@ -232,15 +146,209 @@ def _resolve_source_pdfs(rows: list[EvidenceRow], explicit_pdfs: list[str], sear
     return found
 
 
-def _cmd_render(args: argparse.Namespace) -> int:
-    rows = read_evidence_table(args.table)
-    src_pdfs = _resolve_source_pdfs(rows, args.pdfs or [], Path(args.xlsx).resolve().parent)
+@app.command()
+def colors(
+    xlsx: Annotated[str, typer.Argument()],
+    json_out: JsonOpt = False,
+) -> None:
+    """List data-only numeric cells grouped by fill color."""
+    groups = group_dataonly_cells_by_color(xlsx)
+    if json_out:
+        _print_json([g.model_dump() for g in groups])
+    else:
+        _print_color_groups(groups)
+
+
+@app.command()
+def inspect(
+    xlsx: Annotated[str, typer.Argument()],
+    color: ColorOpt = None,
+    select_color: SelectColorOpt = False,
+    all_colors: AllColorsOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Extract data-only numeric cells from .xlsx."""
+    cells = _extract_target_cells(
+        xlsx,
+        color=color,
+        select_color=select_color,
+        all_colors=all_colors,
+        json_out=json_out,
+    )
+    if json_out:
+        _print_json([c.model_dump() for c in cells])
+    else:
+        print(f"Extracted {len(cells)} data-only numeric cells from {xlsx}:")
+        for c in cells:
+            color_tag = f"[{c.fill_color}]" if c.fill_color else ""
+            print(f"  {c.item_id}\t{c.sheet_name}!{c.cell_ref}\t{color_tag}\t= {c.raw_value}")
+
+
+@app.command()
+def candidates(
+    xlsx: Annotated[str, typer.Argument()],
+    pdfs: Annotated[list[str], typer.Argument()],
+    top_k: Annotated[int, typer.Option("--top-k")] = 5,
+    lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
+    color: ColorOpt = None,
+    select_color: SelectColorOpt = False,
+    all_colors: AllColorsOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """List sheet input cells with top PDF source candidates."""
+    cells = _extract_target_cells(
+        xlsx,
+        color=color,
+        select_color=select_color,
+        all_colors=all_colors,
+        json_out=json_out,
+    )
+    index = PdfCorpusIndex(list(pdfs))
+    libs = _load_relevant_libraries(pdfs, lib_dir)
+    payload = []
+    for cell in cells:
+        cands = _find_combined_candidates(cell, index, libs, max(top_k, 1))
+        if json_out:
+            payload.append({"cell": cell.model_dump(), "candidates": [c.model_dump() for c in cands]})
+        else:
+            print(
+                f"{cell.item_id} | {cell.sheet_name}!{cell.cell_ref} | {cell.combined_label} | val={cell.raw_value} {cell.unit}"
+                + (f" | note={cell.context_note}" if cell.context_note else "")
+            )
+            if not cands:
+                print("    (no candidates)")
+            for c in cands:
+                print(
+                    f"    {c.cand_id}: {c.pdf_name} pdf_p={c.pdf_page} doc_p={c.doc_page} [{c.match_kind}] "
+                    f"anchor={c.anchor_text!r} token={c.matched_token!r} :: {c.line_snippet}"
+                )
+    if json_out:
+        _print_json(payload)
+
+
+@app.command()
+def search(
+    pdfs: Annotated[list[str], typer.Argument()],
+    query: Annotated[str, typer.Option("-q", "--query")] = "",
+    value: Annotated[float | None, typer.Option("-v", "--value")] = None,
+    top_k: Annotated[int, typer.Option("--top-k")] = 8,
+    json_out: JsonOpt = False,
+) -> None:
+    """Search source PDFs by nuclide/keyword and/or numeric value."""
+    index = PdfCorpusIndex(list(pdfs))
+    cands = index.search_query(query=query, value=value, max_results=top_k)
+    if json_out:
+        _print_json([c.model_dump() for c in cands])
+    else:
+        for c in cands:
+            print(
+                f"{c.cand_id}: {c.pdf_name} pdf_p={c.pdf_page} (doc_p={c.doc_page} {c.section_hint}) "
+                f"[{c.match_kind}] anchor={c.anchor_text!r} token={c.matched_token!r}\n    {c.line_snippet}"
+            )
+
+
+@app.command("write-table")
+def write_table(
+    xlsx: Annotated[str, typer.Argument()],
+    pdfs: Annotated[list[str], typer.Argument()],
+    decisions_json: Annotated[str | None, typer.Option("-d", "--decisions-json", help="JSON file with agent overrides")] = None,
+    out_table: Annotated[str, typer.Option("-o", "--out-table")] = "output/3_evidence_table.xlsx",
+    lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
+    color: ColorOpt = None,
+    select_color: SelectColorOpt = False,
+    all_colors: AllColorsOpt = False,
+) -> None:
+    """Build 3_evidence_table.xlsx deterministically + optional agent JSON overrides."""
+    cells = _extract_target_cells(
+        xlsx,
+        color=color,
+        select_color=select_color,
+        all_colors=all_colors,
+    )
+    index = PdfCorpusIndex(list(pdfs))
+    libs = _load_relevant_libraries(pdfs, lib_dir)
+    base_rows = {
+        cell.item_id: deterministic_fallback_row(cell, _find_combined_candidates(cell, index, libs, 5))
+        for cell in cells
+    }
+
+    if decisions_json:
+        raw_data = json.loads(Path(decisions_json).read_text(encoding="utf-8"))
+        items = raw_data["decisions"] if isinstance(raw_data, dict) and "decisions" in raw_data else raw_data
+        for ov in items:
+            iid = str(ov.get("item_id") or "").strip()
+            if iid in base_rows:
+                merged = base_rows[iid].model_dump()
+                for k, v in ov.items():
+                    if k in merged and v is not None:
+                        merged[k] = v
+                base_rows[iid] = EvidenceRow(**merged)
+            else:
+                base_rows[iid] = EvidenceRow(**ov)
+
+    ordered = list(base_rows.values())
+    out_path = write_evidence_table(ordered, out_table)
+    print(f"Wrote {len(ordered)} evidence rows -> {out_path}")
+    for r in ordered:
+        print(
+            f"  {r.item_id}\t[{r.status}]\t{r.sheet_name}!{r.cell_ref}\t{r.item_label}\t"
+            f"<- {r.source_pdf} p.{r.pdf_page} ({r.anchor_text}: {r.source_value_text})"
+        )
+
+
+@app.command()
+def match(
+    xlsx: Annotated[str, typer.Argument()],
+    pdfs: Annotated[list[str], typer.Argument()],
+    out_dir: Annotated[str, typer.Option("-o", "--out-dir")] = "output",
+    model: Annotated[str, typer.Option("--model")] = DEFAULT_MODEL,
+    base_url: Annotated[str, typer.Option("--base-url")] = DEFAULT_BASE_URL,
+    top_k: Annotated[int, typer.Option("--top-k")] = 5,
+    lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
+    color: ColorOpt = None,
+    select_color: SelectColorOpt = False,
+    all_colors: AllColorsOpt = False,
+) -> None:
+    """Extract sheet context & match against PDFs via local LLM -> 3_evidence_table.xlsx."""
+    cells = _extract_target_cells(
+        xlsx,
+        color=color,
+        select_color=select_color,
+        all_colors=all_colors,
+    )
+    if cells:
+        sheet_dump = dump_workbook_context(xlsx, cells)
+        cells = extract_context_with_llm(sheet_dump, cells, model=model, base_url=base_url)
+    index = PdfCorpusIndex(list(pdfs))
+    libs = _load_relevant_libraries(pdfs, lib_dir)
+    pairs = [(cell, _find_combined_candidates(cell, index, libs, top_k)) for cell in cells]
+    rows = match_cells_with_local_llm(pairs, model=model, base_url=base_url)
+    table_path = write_evidence_table(rows, Path(out_dir) / "3_evidence_table.xlsx")
+    print(f"Matched {len(rows)} items with model '{model}' -> {table_path}")
+    for r in rows:
+        print(
+            f"  {r.item_id}\t[{r.status}]\t{r.item_label} ({r.sheet_value}) -> "
+            f"{r.source_pdf} p.{r.pdf_page} [{r.anchor_text}: {r.source_value_text}] {r.notes}"
+        )
+
+
+@app.command()
+def render(
+    xlsx: Annotated[str, typer.Argument()],
+    table: Annotated[str, typer.Argument(help="Path to 3_evidence_table.xlsx (auto-generated or human-edited)")],
+    pdfs: Annotated[list[str] | None, typer.Argument(help="Optional explicit source PDF paths")] = None,
+    out_dir: Annotated[str, typer.Option("-o", "--out-dir")] = "output",
+    no_previews: Annotated[bool, typer.Option("--no-previews")] = False,
+) -> None:
+    """Deterministically render marked sheet PDF & marked source PDFs from 3_evidence_table.xlsx."""
+    rows = read_evidence_table(table)
+    src_pdfs = _resolve_source_pdfs(rows, pdfs or [], Path(xlsx).resolve().parent)
     summary = render_all_deliverables(
-        xlsx_path=args.xlsx,
+        xlsx_path=xlsx,
         rows=rows,
         source_pdfs=src_pdfs,
-        out_dir=args.out_dir,
-        with_previews=not args.no_previews,
+        out_dir=out_dir,
+        with_previews=not no_previews,
     )
     print(f"Deliverable 1 (Marked Sheet PDF): {summary.marked_sheet_pdf} ({summary.sheet_marks_placed} marks)")
     for p in summary.marked_source_pdfs:
@@ -248,149 +356,87 @@ def _cmd_render(args: argparse.Namespace) -> int:
         print(f"Deliverable 2 (Marked Source PDF): {p} ({cnt} marks)")
     for p in summary.marked_excerpt_pdfs:
         print(f"Deliverable 2 Excerpt (Marked Pages Only): {p}")
-    print(f"Deliverable 3 (Evidence Table): {Path(args.table).resolve()}")
+    print(f"Deliverable 3 (Evidence Table): {Path(table).resolve()}")
     if summary.preview_images:
-        print(f"Cropped Previews: {len(summary.preview_images)} PNGs in {Path(args.out_dir).resolve() / 'previews'}")
+        print(f"Cropped Previews: {len(summary.preview_images)} PNGs in {Path(out_dir).resolve() / 'previews'}")
     for w in summary.warnings:
         print(f"  WARNING: {w}", file=sys.stderr)
-    return 0
 
 
-def _cmd_auto(args: argparse.Namespace) -> int:
-    rc = _cmd_match(args)
-    if rc != 0:
-        return rc
-    render_ns = argparse.Namespace(
-        xlsx=args.xlsx,
-        table=str(Path(args.out_dir) / "3_evidence_table.xlsx"),
-        pdfs=args.pdfs,
-        out_dir=args.out_dir,
-        no_previews=args.no_previews,
+@app.command()
+def auto(
+    xlsx: Annotated[str, typer.Argument()],
+    pdfs: Annotated[list[str], typer.Argument()],
+    out_dir: Annotated[str, typer.Option("-o", "--out-dir")] = "output",
+    model: Annotated[str, typer.Option("--model")] = DEFAULT_MODEL,
+    base_url: Annotated[str, typer.Option("--base-url")] = DEFAULT_BASE_URL,
+    top_k: Annotated[int, typer.Option("--top-k")] = 5,
+    lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
+    color: ColorOpt = None,
+    select_color: SelectColorOpt = False,
+    all_colors: AllColorsOpt = False,
+    no_previews: Annotated[bool, typer.Option("--no-previews")] = False,
+) -> None:
+    """Run local LLM context+match + PDF highlighter rendering end-to-end."""
+    match(
+        xlsx=xlsx,
+        pdfs=pdfs,
+        out_dir=out_dir,
+        model=model,
+        base_url=base_url,
+        top_k=top_k,
+        lib_dir=lib_dir,
+        color=color,
+        select_color=select_color,
+        all_colors=all_colors,
     )
-    return _cmd_render(render_ns)
+    render(
+        xlsx=xlsx,
+        table=str(Path(out_dir) / "3_evidence_table.xlsx"),
+        pdfs=pdfs,
+        out_dir=out_dir,
+        no_previews=no_previews,
+    )
 
 
-def _cmd_studio(args: argparse.Namespace) -> int:
-    pdfs: list[str] = [str(p) for p in (args.pdfs or [])]
-    if not pdfs:
-        pdfs = sorted(
+@app.command()
+def studio(
+    pdfs: Annotated[list[str] | None, typer.Argument(help="Reference PDFs (defaults to *.pdf in current directory)")] = None,
+    lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
+    model: Annotated[str, typer.Option("--model", help="Local LLM model for BBox field suggestions")] = DEFAULT_MODEL,
+    base_url: Annotated[str, typer.Option("--base-url", help="Ollama / OpenAI-compatible base URL")] = DEFAULT_BASE_URL,
+    port: Annotated[int, typer.Option("--port")] = 8765,
+    no_open: Annotated[bool, typer.Option("--no-open", help="Do not open browser automatically")] = False,
+) -> None:
+    """Launch local web GUI to curate, edit, and save per-literature JSON libraries."""
+    resolved_pdfs = list(pdfs or [])
+    if not resolved_pdfs:
+        resolved_pdfs = sorted(
             str(p)
             for p in Path.cwd().glob("*.pdf")
             if not p.name.startswith(("1_marked_", "2_marked_"))
         )
-    if not pdfs:
-        print("No reference PDFs found in current directory. Pass PDF paths explicitly.", file=sys.stderr)
-        return 1
+    if not resolved_pdfs:
+        typer.echo("No reference PDFs found in current directory. Pass PDF paths explicitly.", err=True)
+        raise typer.Exit(code=1)
     run_studio_server(
-        pdf_paths=pdfs,
-        lib_dir=args.lib_dir,
-        port=args.port,
-        open_browser=not args.no_open,
-        model=args.model,
-        base_url=args.base_url,
+        pdf_paths=resolved_pdfs,
+        lib_dir=lib_dir,
+        port=port,
+        open_browser=not no_open,
+        model=model,
+        base_url=base_url,
     )
-    return 0
-
-
-def _add_color_args(sp: argparse.ArgumentParser) -> None:
-    sp.add_argument(
-        "--color",
-        action="append",
-        default=None,
-        help="Target fill color key (e.g. '#FFF2CC', 'none') or sample cell ref (e.g. 'C5', 'Sheet1!C5'). Repeatable.",
-    )
-    sp.add_argument("--select-color", action="store_true", help="Interactively choose target fill colors")
-    sp.add_argument("--all-colors", action="store_true", help="Include all data-only numeric cells without prompting")
-
-
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="markval", description="Spreadsheet & Source PDF Verification Highlighter")
-    sub = p.add_subparsers(dest="cmd", required=True)
-
-    p_col = sub.add_parser("colors", help="List data-only numeric cells grouped by fill color")
-    p_col.add_argument("xlsx")
-    p_col.add_argument("--json", action="store_true")
-    p_col.set_defaults(func=_cmd_colors)
-
-    p_ins = sub.add_parser("inspect", help="Extract data-only numeric cells from .xlsx")
-    p_ins.add_argument("xlsx")
-    _add_color_args(p_ins)
-    p_ins.add_argument("--json", action="store_true")
-    p_ins.set_defaults(func=_cmd_inspect)
-
-    p_cand = sub.add_parser("candidates", help="List sheet input cells with top PDF source candidates")
-    p_cand.add_argument("xlsx")
-    p_cand.add_argument("pdfs", nargs="+")
-    p_cand.add_argument("--top-k", type=int, default=5)
-    p_cand.add_argument("--lib-dir", default=str(DEFAULT_LIB_DIR))
-    _add_color_args(p_cand)
-    p_cand.add_argument("--json", action="store_true")
-    p_cand.set_defaults(func=_cmd_candidates)
-
-    p_srch = sub.add_parser("search", help="Search source PDFs by nuclide/keyword and/or numeric value")
-    p_srch.add_argument("pdfs", nargs="+")
-    p_srch.add_argument("-q", "--query", default="")
-    p_srch.add_argument("-v", "--value", type=float, default=None)
-    p_srch.add_argument("--top-k", type=int, default=8)
-    p_srch.add_argument("--json", action="store_true")
-    p_srch.set_defaults(func=_cmd_search)
-
-    p_wt = sub.add_parser("write-table", help="Build 3_evidence_table.xlsx deterministically + optional agent JSON overrides")
-    p_wt.add_argument("xlsx")
-    p_wt.add_argument("pdfs", nargs="+")
-    p_wt.add_argument("-d", "--decisions-json", default=None, help="JSON file with agent overrides")
-    p_wt.add_argument("-o", "--out-table", default="output/3_evidence_table.xlsx")
-    p_wt.add_argument("--lib-dir", default=str(DEFAULT_LIB_DIR))
-    _add_color_args(p_wt)
-    p_wt.set_defaults(func=_cmd_write_table)
-
-    p_m = sub.add_parser("match", help="Extract sheet context & match against PDFs via local LLM -> 3_evidence_table.xlsx")
-    p_m.add_argument("xlsx")
-    p_m.add_argument("pdfs", nargs="+")
-    p_m.add_argument("-o", "--out-dir", default="output")
-    p_m.add_argument("--model", default=DEFAULT_MODEL)
-    p_m.add_argument("--base-url", default=DEFAULT_BASE_URL)
-    p_m.add_argument("--top-k", type=int, default=5)
-    p_m.add_argument("--lib-dir", default=str(DEFAULT_LIB_DIR))
-    _add_color_args(p_m)
-    p_m.set_defaults(func=_cmd_match)
-
-    p_r = sub.add_parser("render", help="Deterministically render marked sheet PDF & marked source PDFs from 3_evidence_table.xlsx")
-    p_r.add_argument("xlsx")
-    p_r.add_argument("table", help="Path to 3_evidence_table.xlsx (auto-generated or human-edited)")
-    p_r.add_argument("pdfs", nargs="*", help="Optional explicit source PDF paths")
-    p_r.add_argument("-o", "--out-dir", default="output")
-    p_r.add_argument("--no-previews", action="store_true")
-    p_r.set_defaults(func=_cmd_render)
-
-    p_a = sub.add_parser("auto", help="Run local LLM context+match + PDF highlighter rendering end-to-end")
-    p_a.add_argument("xlsx")
-    p_a.add_argument("pdfs", nargs="+")
-    p_a.add_argument("-o", "--out-dir", default="output")
-    p_a.add_argument("--model", default=DEFAULT_MODEL)
-    p_a.add_argument("--base-url", default=DEFAULT_BASE_URL)
-    p_a.add_argument("--top-k", type=int, default=5)
-    p_a.add_argument("--lib-dir", default=str(DEFAULT_LIB_DIR))
-    _add_color_args(p_a)
-    p_a.add_argument("--no-previews", action="store_true")
-    p_a.set_defaults(func=_cmd_auto)
-
-    p_st = sub.add_parser("studio", help="Launch local web GUI to curate, edit, and save per-literature JSON libraries")
-    p_st.add_argument("pdfs", nargs="*", help="Reference PDFs (defaults to *.pdf in current directory)")
-    p_st.add_argument("--lib-dir", default=str(DEFAULT_LIB_DIR), help="Directory for per-literature JSON files")
-    p_st.add_argument("--model", default=DEFAULT_MODEL, help="Local LLM model for BBox field suggestions")
-    p_st.add_argument("--base-url", default=DEFAULT_BASE_URL, help="Ollama / OpenAI-compatible base URL")
-    p_st.add_argument("--port", type=int, default=8765)
-    p_st.add_argument("--no-open", action="store_true", help="Do not open browser automatically")
-    p_st.set_defaults(func=_cmd_studio)
-
-    return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        app(args=argv)
+    except SystemExit as exc:
+        if isinstance(exc.code, int):
+            return exc.code
+        return 1 if exc.code else 0
+    return 0
 
 
 if __name__ == "__main__":

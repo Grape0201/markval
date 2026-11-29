@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import threading
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-import httpx
 import openpyxl
 import pymupdf as fitz
 import pytest
+from fastapi.testclient import TestClient
 from openpyxl.styles import PatternFill
 
 import markval.local_llm as llm_mod
@@ -35,7 +33,7 @@ from markval.sheet_inspector import (
     group_dataonly_cells_by_color,
     inspect_workbook,
 )
-from markval.studio_server import StudioState, make_studio_handler
+from markval.studio_server import StudioState, create_studio_app
 
 
 def _make_sample_p107_pdf(path: Path) -> Path:
@@ -290,48 +288,45 @@ def test_curated_library_and_studio_server(tmp_path: Path) -> None:
     assert "固体・密封でない場合の一般値として優先採用" in cands[0].line_snippet
 
     state = StudioState([suryo_pdf], lib_dir=lib_dir)
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_studio_handler(state))
-    port = srv.server_address[1]
-    th = threading.Thread(target=srv.serve_forever, daemon=True)
-    th.start()
-    try:
-        base = f"http://127.0.0.1:{port}"
-        r_html = httpx.get(f"{base}/")
-        assert r_html.status_code == 200
-        assert "markval studio" in r_html.text
+    client = TestClient(create_studio_app(state))
 
-        r_docs = httpx.get(f"{base}/api/docs").json()
-        assert len(r_docs["docs"]) == 1
-        assert r_docs["docs"][0]["has_json"] is True
+    r_html = client.get("/")
+    assert r_html.status_code == 200
+    assert "markval studio" in r_html.text
 
-        r_load = httpx.post(f"{base}/api/docs/load", json={"pdf_name": "suryo_sample.pdf"}).json()
-        assert r_load["source_pdf"] == "suryo_sample.pdf"
-        assert len(r_load["page_sizes"]) == r_load["total_pages"]
+    r_docs = client.get("/api/docs").json()
+    assert len(r_docs["docs"]) == 1
+    assert r_docs["docs"][0]["has_json"] is True
 
-        r_img = httpx.get(f"{base}/api/page-image?pdf=suryo_sample.pdf&page=1&dpi=72")
-        assert r_img.status_code == 200
-        assert r_img.headers["content-type"] == "image/png"
+    r_load = client.post("/api/docs/load", json={"pdf_name": "suryo_sample.pdf"}).json()
+    assert r_load["source_pdf"] == "suryo_sample.pdf"
+    assert len(r_load["page_sizes"]) == r_load["total_pages"]
 
-        r_reg = httpx.post(
-            f"{base}/api/extract-region",
-            json={"pdf_name": "suryo_sample.pdf", "pdf_page": 1, "bbox": [0, 0, 500, 200]},
-        ).json()
-        assert "raw_text" in r_reg and len(r_reg["bbox"]) == 4
+    r_img = client.get("/api/page-image?pdf=suryo_sample.pdf&page=1&dpi=72")
+    assert r_img.status_code == 200
+    assert r_img.headers["content-type"] == "image/png"
 
-        r_sug = httpx.post(
-            f"{base}/api/suggest-from-region",
-            json={"pdf_name": "suryo_sample.pdf", "pdf_page": 1, "bbox": [60, 80, 300, 120], "use_llm": False},
-        ).json()
-        assert len(r_sug["value_bbox"]) == 4
-        assert r_sug["llm_used"] is False
+    r_reg = client.post(
+        "/api/extract-region",
+        json={"pdf_name": "suryo_sample.pdf", "pdf_page": 1, "bbox": [0, 0, 500, 200]},
+    ).json()
+    assert "raw_text" in r_reg and len(r_reg["bbox"]) == 4
 
-        r_load.pop("page_sizes", None)
-        r_load.pop("json_path", None)
-        r_save = httpx.post(f"{base}/api/docs/save", json={"doc": r_load}).json()
-        assert r_save["ok"] is True
-    finally:
-        srv.shutdown()
-        srv.server_close()
+    r_sug = client.post(
+        "/api/suggest-from-region",
+        json={"pdf_name": "suryo_sample.pdf", "pdf_page": 1, "bbox": [60, 80, 300, 120], "use_llm": False},
+    ).json()
+    assert len(r_sug["value_bbox"]) == 4
+    assert r_sug["llm_used"] is False
+
+    r_load.pop("page_sizes", None)
+    r_load.pop("json_path", None)
+    r_save = client.post("/api/docs/save", json={"doc": r_load}).json()
+    assert r_save["ok"] is True
+
+    r_err = client.post("/api/docs/load", json={"pdf_name": "missing.pdf"})
+    assert r_err.status_code == 400
+    assert "error" in r_err.json()
 
 
 def test_color_grouping_selector_and_llm_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

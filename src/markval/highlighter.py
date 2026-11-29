@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -67,9 +69,6 @@ def _prepare_workbook_for_pdf(wb: openpyxl.Workbook) -> None:
 
 
 def _convert_xlsx_to_pdf(xlsx_path: Path, out_dir: Path, soffice_bin: str) -> Path:
-    import os
-    import sys
-
     # Isolate LibreOffice user profile + ensure macOS system CJK fonts are visible to Homebrew Fontconfig
     with tempfile.TemporaryDirectory() as prof_dir:
         prof_p = Path(prof_dir)
@@ -135,28 +134,23 @@ def _draw_highlight_and_badge(
     annot.set_info(title="markval", content=tooltip)
     annot.update()
 
-    # Compute compact badge box (~10-14pt wide, 6.6pt tall) so it fits inside narrow table gutters
     label = item_id.strip()
     bw = max(9.6, 3.3 * len(label) + 3.2)
     bh = 6.6
 
     if badge_inside_left_of is not None and (padded.x0 - badge_inside_left_of.x0) >= bw + 2.5:
-        # Place neatly on the left inside the spreadsheet cell!
         bx0 = badge_inside_left_of.x0 + 1.8
         by0 = padded.y0 + (padded.height - bh) / 2.0
     else:
-        # 1) Try left gutter on the same line
         left_probe = fitz.Rect(padded.x0 - bw - 1.4, padded.y0 + 1.0, padded.x0 - 0.6, padded.y1 - 1.0)
         right_probe = fitz.Rect(padded.x1 + 0.8, padded.y0 + 1.0, padded.x1 + bw + 1.8, padded.y1 - 1.0)
         if left_probe.x0 > 6.0 and not page.get_text("words", clip=left_probe):
             bx0 = padded.x0 - bw - 1.0
             by0 = padded.y0 + (padded.height - bh) / 2.0
-        # 2) Try right gutter on the same line (e.g. after scientific notation in wide columns)
         elif right_probe.x1 < page.rect.width - 6.0 and not page.get_text("words", clip=right_probe):
             bx0 = padded.x1 + 1.2
             by0 = padded.y0 + (padded.height - bh) / 2.0
         else:
-            # 3) Fallback: tuck tightly on top-right or top-left without intruding into row above
             bx0 = max(4.0, padded.x1 - bw)
             by0 = max(4.0, padded.y0 - bh + 0.8)
 
@@ -166,7 +160,6 @@ def _draw_highlight_and_badge(
     shape.finish(color=fg_rgb, fill=bg_rgb, width=0.5)
     shape.commit(overlay=True)
 
-    # Insert crisp ASCII label (#1, #2...) centered in badge_rect
     text_pt = fitz.Point(badge_rect.x0 + 1.5, badge_rect.y1 - 1.4)
     page.insert_text(text_pt, label, fontsize=4.9, fontname="helv", color=fg_rgb, overlay=True)
 
@@ -184,6 +177,30 @@ def _save_crop_preview(page: fitz.Page, focus_rect: fitz.Rect, out_png: Path) ->
     pix = page.get_pixmap(dpi=180, clip=clip, annots=True)
     pix.save(out_png)
     return out_png
+
+
+def _scan_probe_cells(
+    doc_probe: fitz.Document,
+    color_key_to_row: dict[tuple[int, int, int], EvidenceRow],
+) -> dict[str, tuple[int, fitz.Rect]]:
+    """Scan probe PDF vector fills to map each unique RGB back to (page_idx, cell_rect)."""
+    found_cells: dict[str, tuple[int, fitz.Rect]] = {}
+    for p_idx in range(len(doc_probe)):
+        for d in doc_probe[p_idx].get_drawings():
+            fill = d.get("fill")
+            if not fill or len(fill) < 3:
+                continue
+            rgb = (round(fill[0] * 255), round(fill[1] * 255), round(fill[2] * 255))
+            erow = color_key_to_row.get(rgb)
+            if erow is None:
+                continue
+            r = fitz.Rect(d["rect"])
+            if erow.item_id in found_cells:
+                prev_p, prev_r = found_cells[erow.item_id]
+                if prev_p == p_idx:
+                    r = prev_r | r
+            found_cells[erow.item_id] = (p_idx, r)
+    return found_cells
 
 
 def render_marked_sheet_pdf(
@@ -205,6 +222,7 @@ def render_marked_sheet_pdf(
         wb_clean = openpyxl.load_workbook(xlsx_path)
         _prepare_workbook_for_pdf(wb_clean)
         wb_clean.save(clean_xlsx)
+        wb_clean.close()
 
         wb_probe = openpyxl.load_workbook(xlsx_path)
         _prepare_workbook_for_pdf(wb_probe)
@@ -220,11 +238,11 @@ def render_marked_sheet_pdf(
             g_val = (idx // 250) % 256
             b_val = (idx % 250) + 1
             hex_color = f"FE{g_val:02X}{b_val:02X}"
-            ws_p = wb_probe[erow.sheet_name]
-            ws_p[erow.cell_ref].fill = PatternFill("solid", fgColor=hex_color)
+            wb_probe[erow.sheet_name][erow.cell_ref].fill = PatternFill("solid", fgColor=hex_color)
             color_key_to_row[(254, g_val, b_val)] = erow
 
         wb_probe.save(probe_xlsx)
+        wb_probe.close()
 
         clean_dir = tmp_dir / "out_clean"
         probe_dir = tmp_dir / "out_probe"
@@ -234,64 +252,48 @@ def render_marked_sheet_pdf(
         clean_pdf = _convert_xlsx_to_pdf(clean_xlsx, clean_dir, soffice_bin)
         probe_pdf = _convert_xlsx_to_pdf(probe_xlsx, probe_dir, soffice_bin)
 
-        doc_clean = fitz.open(clean_pdf)
-        doc_probe = fitz.open(probe_pdf)
-
-        # Scan probe PDF vector fills to map each unique RGB back to (page_idx, cell_rect)
-        found_cells: dict[str, tuple[int, fitz.Rect]] = {}
-        for p_idx in range(len(doc_probe)):
-            for d in doc_probe[p_idx].get_drawings():
-                fill = d.get("fill")
-                if not fill or len(fill) < 3:
+        with fitz.open(clean_pdf) as doc_clean, fitz.open(probe_pdf) as doc_probe:
+            found_cells = _scan_probe_cells(doc_probe, color_key_to_row)
+            placed = 0
+            for erow in rows:
+                loc = found_cells.get(erow.item_id)
+                if loc is None:
+                    warnings.append(
+                        f"{erow.item_id} ({erow.sheet_name}!{erow.cell_ref}): シートPDF上でセル座標を特定できませんでした"
+                    )
                     continue
-                rgb = (round(fill[0] * 255), round(fill[1] * 255), round(fill[2] * 255))
-                if rgb in color_key_to_row:
-                    erow = color_key_to_row[rgb]
-                    r = fitz.Rect(d["rect"])
-                    if erow.item_id in found_cells:
-                        prev_p, prev_r = found_cells[erow.item_id]
-                        if prev_p == p_idx:
-                            r = prev_r | r
-                    found_cells[erow.item_id] = (p_idx, r)
+                p_idx, cell_rect = loc
+                page = doc_clean[p_idx]
 
-        placed = 0
-        for erow in rows:
-            loc = found_cells.get(erow.item_id)
-            if loc is None:
-                warnings.append(f"{erow.item_id} ({erow.sheet_name}!{erow.cell_ref}): シートPDF上でセル座標を特定できませんでした")
-                continue
-            p_idx, cell_rect = loc
-            page = doc_clean[p_idx]
+                cell_words = page.get_text("words", clip=cell_rect)
+                if cell_words:
+                    txt_rect = fitz.Rect(cell_words[0][:4])
+                    for w in cell_words[1:]:
+                        txt_rect |= fitz.Rect(w[:4])
+                else:
+                    txt_rect = fitz.Rect(
+                        cell_rect.x0 + 2.0, cell_rect.y0 + 2.0, cell_rect.x1 - 2.0, cell_rect.y1 - 2.0
+                    )
 
-            # Tighten highlight to text inside the cell if text words exist, keeping cell_rect for left badge placement
-            cell_words = page.get_text("words", clip=cell_rect)
-            if cell_words:
-                txt_rect = fitz.Rect(cell_words[0][:4])
-                for w in cell_words[1:]:
-                    txt_rect |= fitz.Rect(w[:4])
-            else:
-                txt_rect = fitz.Rect(
-                    cell_rect.x0 + 2.0, cell_rect.y0 + 2.0, cell_rect.x1 - 2.0, cell_rect.y1 - 2.0
+                tooltip = (
+                    f"{erow.item_id} [{erow.status}] {erow.item_label} = {erow.sheet_value} {erow.unit} "
+                    f"(出典: {erow.source_pdf} p.{erow.pdf_page})"
                 )
+                union_r = _draw_highlight_and_badge(
+                    page,
+                    txt_rect,
+                    erow.item_id,
+                    erow.status,
+                    tooltip,
+                    badge_inside_left_of=cell_rect,
+                )
+                placed += 1
+                if preview_dir is not None:
+                    safe_id = erow.item_id.lstrip("#")
+                    previews.append(_save_crop_preview(page, union_r, preview_dir / f"{safe_id}_sheet.png"))
 
-            tooltip = f"{erow.item_id} [{erow.status}] {erow.item_label} = {erow.sheet_value} {erow.unit} (出典: {erow.source_pdf} p.{erow.pdf_page})"
-            union_r = _draw_highlight_and_badge(
-                page,
-                txt_rect,
-                erow.item_id,
-                erow.status,
-                tooltip,
-                badge_inside_left_of=cell_rect,
-            )
-            placed += 1
-            if preview_dir is not None:
-                safe_id = erow.item_id.lstrip("#")
-                previews.append(_save_crop_preview(page, union_r, preview_dir / f"{safe_id}_sheet.png"))
-
-        out_pdf_path.parent.mkdir(parents=True, exist_ok=True)
-        doc_clean.save(out_pdf_path)
-        doc_clean.close()
-        doc_probe.close()
+            out_pdf_path.parent.mkdir(parents=True, exist_ok=True)
+            doc_clean.save(out_pdf_path)
 
     return placed, previews, warnings
 
@@ -306,9 +308,8 @@ def render_marked_source_pdfs(
     by_pdf: dict[str, list[EvidenceRow]] = {}
     warnings: list[str] = []
     for erow in rows:
-        if not erow.source_pdf or not erow.pdf_page:
-            continue
-        by_pdf.setdefault(erow.source_pdf, []).append(erow)
+        if erow.source_pdf and erow.pdf_page:
+            by_pdf.setdefault(erow.source_pdf, []).append(erow)
 
     marked_pdfs: list[Path] = []
     excerpt_pdfs: list[Path] = []
@@ -322,62 +323,61 @@ def render_marked_source_pdfs(
             warnings.append(f"出典PDF '{pdf_name}' が見つかりません")
             continue
 
-        doc = fitz.open(src_path)
-        touched_pages: set[int] = set()
-        pdf_placed = 0
+        with fitz.open(src_path) as doc:
+            touched_pages: set[int] = set()
+            pdf_placed = 0
 
-        for erow in erows:
-            assert erow.pdf_page is not None
-            p_idx = erow.pdf_page - 1
-            if not (0 <= p_idx < len(doc)):
-                warnings.append(f"{erow.item_id}: PDFページ範囲外 ({erow.pdf_page})")
-                continue
-            page = doc[p_idx]
-            val_rect, anchor_rect = locate_evidence_rect(page, erow.anchor_text, erow.source_value_text)
-            if val_rect is None:
-                warnings.append(
-                    f"{erow.item_id}: {pdf_name} p.{erow.pdf_page} 上で値 '{erow.source_value_text}' (anchor='{erow.anchor_text}') の座標が見つかりません"
+            for erow in erows:
+                assert erow.pdf_page is not None
+                p_idx = erow.pdf_page - 1
+                if not (0 <= p_idx < len(doc)):
+                    warnings.append(f"{erow.item_id}: PDFページ範囲外 ({erow.pdf_page})")
+                    continue
+                page = doc[p_idx]
+                val_rect, anchor_rect = locate_evidence_rect(page, erow.anchor_text, erow.source_value_text)
+                if val_rect is None:
+                    warnings.append(
+                        f"{erow.item_id}: {pdf_name} p.{erow.pdf_page} 上で値 '{erow.source_value_text}' (anchor='{erow.anchor_text}') の座標が見つかりません"
+                    )
+                    continue
+
+                if anchor_rect is not None and not anchor_rect.intersects(val_rect):
+                    sh = page.new_shape()
+                    y_line = anchor_rect.y1 + 0.6
+                    sh.draw_line(fitz.Point(anchor_rect.x0, y_line), fitz.Point(anchor_rect.x1, y_line))
+                    fg_rgb, _ = _BADGE_COLORS.get(erow.status, _BADGE_COLORS["OK"])
+                    sh.finish(color=fg_rgb, width=0.8, dashes="[2 1] 0")
+                    sh.commit(overlay=True)
+
+                tooltip = (
+                    f"{erow.item_id} [{erow.status}] シート {erow.sheet_name}!{erow.cell_ref} "
+                    f"({erow.item_label} = {erow.sheet_value})"
                 )
-                continue
+                union_r = _draw_highlight_and_badge(page, val_rect, erow.item_id, erow.status, tooltip)
+                if anchor_rect is not None:
+                    union_r = union_r | anchor_rect
+                touched_pages.add(p_idx)
+                placed += 1
+                pdf_placed += 1
 
-            # Subtle underline on the row anchor (e.g. 'Cs-137') so reviewers immediately see which row was checked
-            if anchor_rect is not None and not anchor_rect.intersects(val_rect):
-                sh = page.new_shape()
-                y_line = anchor_rect.y1 + 0.6
-                sh.draw_line(fitz.Point(anchor_rect.x0, y_line), fitz.Point(anchor_rect.x1, y_line))
-                fg_rgb, _ = _BADGE_COLORS.get(erow.status, _BADGE_COLORS["OK"])
-                sh.finish(color=fg_rgb, width=0.8, dashes="[2 1] 0")
-                sh.commit(overlay=True)
+                if preview_dir is not None:
+                    safe_id = erow.item_id.lstrip("#")
+                    previews.append(_save_crop_preview(page, union_r, preview_dir / f"{safe_id}_source.png"))
 
-            tooltip = f"{erow.item_id} [{erow.status}] シート {erow.sheet_name}!{erow.cell_ref} ({erow.item_label} = {erow.sheet_value})"
-            union_r = _draw_highlight_and_badge(page, val_rect, erow.item_id, erow.status, tooltip)
-            if anchor_rect is not None:
-                union_r = union_r | anchor_rect
-            touched_pages.add(p_idx)
-            placed += 1
-            pdf_placed += 1
+            stem = src_path.stem
+            out_full = out_dir / f"2_marked_{stem}.pdf"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            doc.save(out_full)
+            marked_pdfs.append(out_full)
+            marks_by_out[str(out_full)] = pdf_placed
 
-            if preview_dir is not None:
-                safe_id = erow.item_id.lstrip("#")
-                previews.append(_save_crop_preview(page, union_r, preview_dir / f"{safe_id}_source.png"))
-
-        stem = src_path.stem
-        out_full = out_dir / f"2_marked_{stem}.pdf"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        doc.save(out_full)
-        marked_pdfs.append(out_full)
-        marks_by_out[str(out_full)] = pdf_placed
-
-        if touched_pages:
-            ex_doc = fitz.open()
-            for p_idx in sorted(touched_pages):
-                ex_doc.insert_pdf(doc, from_page=p_idx, to_page=p_idx)
-            out_ex = out_dir / f"2_marked_{stem}_excerpt.pdf"
-            ex_doc.save(out_ex)
-            ex_doc.close()
-            excerpt_pdfs.append(out_ex)
-
-        doc.close()
+            if touched_pages:
+                with fitz.open() as ex_doc:
+                    for p_idx in sorted(touched_pages):
+                        ex_doc.insert_pdf(doc, from_page=p_idx, to_page=p_idx)
+                    out_ex = out_dir / f"2_marked_{stem}_excerpt.pdf"
+                    ex_doc.save(out_ex)
+                excerpt_pdfs.append(out_ex)
 
     return marked_pdfs, excerpt_pdfs, previews, placed, marks_by_out, warnings
 

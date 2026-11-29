@@ -6,6 +6,7 @@ import colorsys
 import re
 import xml.etree.ElementTree as ET
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 
 import openpyxl
@@ -14,6 +15,7 @@ from openpyxl.styles.colors import COLOR_INDEX
 from openpyxl.utils import get_column_letter
 
 from .models import ColorGroup, SheetInputCell
+from .text_utils import parse_cell_float
 
 _THEME_COLOR_TAGS = (
     "dk1",
@@ -33,22 +35,7 @@ _CELL_REF_SELECTOR_RE = re.compile(r"^(?:([^!]+)!)?([A-Za-z]{1,3}\d+)$")
 
 
 def _cell_str(val: object) -> str:
-    if val is None:
-        return ""
-    return str(val).strip()
-
-
-def _to_float(val: object) -> float | None:
-    if isinstance(val, bool) or val is None:
-        return None
-    if isinstance(val, (int, float)):
-        return float(val)
-    s = str(val).strip().replace(",", "")
-    s = re.sub(r"[\u2012\u2013\u2014\u2212\uff0d]", "-", s)
-    try:
-        return float(s)
-    except ValueError:
-        return None
+    return "" if val is None else str(val).strip()
 
 
 def _extract_theme_palette(wb: openpyxl.Workbook) -> list[str]:
@@ -89,10 +76,7 @@ def _apply_tint(hex_rgb: str, tint: float) -> str:
     g = int(hex_rgb[3:5], 16) / 255.0
     b = int(hex_rgb[5:7], 16) / 255.0
     h, l, s = colorsys.rgb_to_hls(r, g, b)
-    if tint < 0:
-        l = l * (1.0 + tint)
-    else:
-        l = l * (1.0 - tint) + tint
+    l = l * (1.0 + tint) if tint < 0 else l * (1.0 - tint) + tint
     l = max(0.0, min(1.0, l))
     nr, ng, nb = colorsys.hls_to_rgb(h, l, s)
     return f"#{round(nr * 255):02X}{round(ng * 255):02X}{round(nb * 255):02X}"
@@ -175,16 +159,11 @@ def _describe_color(color_key: str, hex_rgb: str) -> str:
     return f"{hex_rgb} ({name})"
 
 
-def group_dataonly_cells_by_color(xlsx_path: str | Path) -> list[ColorGroup]:
-    """Group all constant numeric (data-only, non-formula) cells by fill color."""
-    path = Path(xlsx_path)
-    wb = openpyxl.load_workbook(path, data_only=False)
-    palette = _extract_theme_palette(wb)
-
-    counts: dict[str, int] = defaultdict(int)
-    hex_map: dict[str, str] = {}
-    samples: dict[str, list[str]] = defaultdict(list)
-
+def _iter_dataonly_numeric_cells(
+    wb: openpyxl.Workbook,
+    palette: list[str],
+) -> Iterator[tuple[str, int, int, Cell, float, str, str]]:
+    """Yield (sheet_name, row, col, cell, numeric_value, color_key, hex_rgb) for constant numeric cells."""
     for sheet_name in wb.sheetnames:
         ws = wb[sheet_name]
         if ws.sheet_state != "visible":
@@ -197,41 +176,19 @@ def group_dataonly_cells_by_color(xlsx_path: str | Path) -> list[ColorGroup]:
                 raw = cell.value
                 if raw is None or (isinstance(raw, str) and raw.strip().startswith("=")):
                     continue
-                if _to_float(raw) is None:
+                num = parse_cell_float(raw)
+                if num is None:
                     continue
-                key, hx = resolve_fill_color(cell, palette)
-                counts[key] += 1
-                if hx and key not in hex_map:
-                    hex_map[key] = hx
-                if len(samples[key]) < 5:
-                    coord = f"{get_column_letter(c)}{r}"
-                    samples[key].append(f"{sheet_name}!{coord}={raw}")
-
-    groups = [
-        ColorGroup(
-            color_key=key,
-            hex_rgb=hex_map.get(key, ""),
-            label=_describe_color(key, hex_map.get(key, "")),
-            count=cnt,
-            samples=samples[key],
-        )
-        for key, cnt in counts.items()
-    ]
-    # Colored groups first (sorted by count desc), then 'none'
-    groups.sort(key=lambda g: (1 if g.color_key == "none" else 0, -g.count, g.color_key))
-    return groups
+                color_key, hex_rgb = resolve_fill_color(cell, palette)
+                yield sheet_name, r, c, cell, num, color_key, hex_rgb
 
 
-def resolve_color_selectors(
-    xlsx_path: str | Path,
+def _resolve_color_selectors_from_wb(
+    wb: openpyxl.Workbook,
+    palette: list[str],
     selectors: list[str],
 ) -> set[str]:
-    """Resolve color keys or sample cell references (e.g. '#FFF2CC', 'FFF2CC', 'none', 'C5', 'Sheet1!C5')."""
-    path = Path(xlsx_path)
-    wb = openpyxl.load_workbook(path, data_only=False)
-    palette = _extract_theme_palette(wb)
     resolved: set[str] = set()
-
     for raw_sel in selectors:
         sel = raw_sel.strip()
         if not sel:
@@ -251,8 +208,48 @@ def resolve_color_selectors(
             resolved.add(f"#{sel.lstrip('#').upper()}")
             continue
         resolved.add(sel)
-
     return resolved
+
+
+def resolve_color_selectors(xlsx_path: str | Path, selectors: list[str]) -> set[str]:
+    """Resolve color keys or sample cell references (e.g. '#FFF2CC', 'FFF2CC', 'none', 'C5', 'Sheet1!C5')."""
+    wb = openpyxl.load_workbook(Path(xlsx_path), data_only=False)
+    try:
+        return _resolve_color_selectors_from_wb(wb, _extract_theme_palette(wb), selectors)
+    finally:
+        wb.close()
+
+
+def group_dataonly_cells_by_color(xlsx_path: str | Path) -> list[ColorGroup]:
+    """Group all constant numeric (data-only, non-formula) cells by fill color."""
+    wb = openpyxl.load_workbook(Path(xlsx_path), data_only=False)
+    try:
+        palette = _extract_theme_palette(wb)
+        counts: dict[str, int] = defaultdict(int)
+        hex_map: dict[str, str] = {}
+        samples: dict[str, list[str]] = defaultdict(list)
+
+        for sheet_name, r, c, cell, _num, key, hx in _iter_dataonly_numeric_cells(wb, palette):
+            counts[key] += 1
+            if hx and key not in hex_map:
+                hex_map[key] = hx
+            if len(samples[key]) < 5:
+                samples[key].append(f"{sheet_name}!{get_column_letter(c)}{r}={cell.value}")
+    finally:
+        wb.close()
+
+    groups = [
+        ColorGroup(
+            color_key=key,
+            hex_rgb=hex_map.get(key, ""),
+            label=_describe_color(key, hex_map.get(key, "")),
+            count=cnt,
+            samples=samples[key],
+        )
+        for key, cnt in counts.items()
+    ]
+    groups.sort(key=lambda g: (1 if g.color_key == "none" else 0, -g.count, g.color_key))
+    return groups
 
 
 def inspect_workbook(
@@ -267,55 +264,33 @@ def inspect_workbook(
     path = Path(xlsx_path)
     wb_formula = openpyxl.load_workbook(path, data_only=False)
     wb_val = openpyxl.load_workbook(path, data_only=True)
-    palette = _extract_theme_palette(wb_formula)
-    target_colors = resolve_color_selectors(path, fill_colors) if fill_colors else None
+    try:
+        palette = _extract_theme_palette(wb_formula)
+        target_colors = (
+            _resolve_color_selectors_from_wb(wb_formula, palette, fill_colors) if fill_colors else None
+        )
 
-    results: list[SheetInputCell] = []
-    seq = 1
-
-    for sheet_name in wb_formula.sheetnames:
-        ws_f = wb_formula[sheet_name]
-        ws_v = wb_val[sheet_name]
-        if ws_f.sheet_state != "visible":
-            continue
-
-        for r in range(1, ws_f.max_row + 1):
-            for c in range(1, ws_f.max_column + 1):
-                cell_f = ws_f.cell(r, c)
-                if isinstance(cell_f, MergedCell):
-                    continue
-                raw_f = cell_f.value
-                if raw_f is None:
-                    continue
-                if isinstance(raw_f, str) and raw_f.strip().startswith("="):
-                    continue
-
-                num = _to_float(raw_f)
-                if num is None:
-                    continue
-
-                color_key, _ = resolve_fill_color(cell_f, palette)
-                if target_colors is not None and color_key not in target_colors:
-                    continue
-
-                cell_ref = f"{get_column_letter(c)}{r}"
-                disp_v = ws_v.cell(r, c).value
-                disp_str = _cell_str(disp_v if disp_v is not None else raw_f)
-
-                results.append(
-                    SheetInputCell(
-                        item_id=f"#{seq}",
-                        sheet_name=sheet_name,
-                        cell_ref=cell_ref,
-                        raw_value=raw_f if isinstance(raw_f, (int, float, str)) else str(raw_f),
-                        numeric_value=num,
-                        display_text=disp_str,
-                        fill_color=color_key,
-                    )
+        results: list[SheetInputCell] = []
+        for sheet_name, r, c, cell_f, num, color_key, _hx in _iter_dataonly_numeric_cells(wb_formula, palette):
+            if target_colors is not None and color_key not in target_colors:
+                continue
+            raw_f = cell_f.value
+            disp_v = wb_val[sheet_name].cell(r, c).value
+            results.append(
+                SheetInputCell(
+                    item_id=f"#{len(results) + 1}",
+                    sheet_name=sheet_name,
+                    cell_ref=f"{get_column_letter(c)}{r}",
+                    raw_value=raw_f if isinstance(raw_f, (int, float, str)) else str(raw_f),
+                    numeric_value=num,
+                    display_text=_cell_str(disp_v if disp_v is not None else raw_f),
+                    fill_color=color_key,
                 )
-                seq += 1
-
-    return results
+            )
+        return results
+    finally:
+        wb_formula.close()
+        wb_val.close()
 
 
 def dump_workbook_context(
@@ -327,51 +302,51 @@ def dump_workbook_context(
     path = Path(xlsx_path)
     wb_f = openpyxl.load_workbook(path, data_only=False)
     wb_v = openpyxl.load_workbook(path, data_only=True)
+    try:
+        target_map: dict[tuple[str, str], str] = {}
+        target_sheets: set[str] = set()
+        if target_cells:
+            for tc in target_cells:
+                target_map[(tc.sheet_name, tc.cell_ref.upper())] = tc.item_id
+                target_sheets.add(tc.sheet_name)
 
-    target_map: dict[tuple[str, str], str] = {}
-    target_sheets: set[str] = set()
-    if target_cells:
-        for tc in target_cells:
-            target_map[(tc.sheet_name, tc.cell_ref.upper())] = tc.item_id
-            target_sheets.add(tc.sheet_name)
+        sections: list[str] = []
+        for sheet_name in wb_f.sheetnames:
+            ws_f = wb_f[sheet_name]
+            ws_v = wb_v[sheet_name]
+            if ws_f.sheet_state != "visible":
+                continue
+            if target_sheets and sheet_name not in target_sheets:
+                continue
 
-    sections: list[str] = []
-    for sheet_name in wb_f.sheetnames:
-        ws_f = wb_f[sheet_name]
-        ws_v = wb_v[sheet_name]
-        if ws_f.sheet_state != "visible":
-            continue
-        if target_sheets and sheet_name not in target_sheets:
-            continue
+            lines = [f"=== Sheet: {sheet_name} ==="]
+            row_limit = min(ws_f.max_row, max_rows_per_sheet)
+            for r in range(1, row_limit + 1):
+                entries: list[str] = []
+                for c in range(1, ws_f.max_column + 1):
+                    cell_f = ws_f.cell(r, c)
+                    if isinstance(cell_f, MergedCell) or cell_f.value is None:
+                        continue
+                    raw_f = cell_f.value
+                    col_let = get_column_letter(c)
+                    marker = target_map.get((sheet_name, f"{col_let}{r}"), "")
+                    tag = f" [{marker}]" if marker else ""
+                    if isinstance(raw_f, str) and raw_f.strip().startswith("="):
+                        val_v = ws_v.cell(r, c).value
+                        val_note = f" (val={val_v})" if val_v is not None else ""
+                        entries.append(f"{col_let}={raw_f.strip()}{val_note}{tag}")
+                    elif isinstance(raw_f, str):
+                        txt = raw_f.strip().replace("\n", " ")
+                        if txt:
+                            entries.append(f'{col_let}="{txt}"{tag}')
+                    else:
+                        entries.append(f"{col_let}={raw_f}{tag}")
+                if entries:
+                    lines.append(f"R{r}: " + " | ".join(entries))
+            if len(lines) > 1:
+                sections.append("\n".join(lines))
 
-        lines = [f"=== Sheet: {sheet_name} ==="]
-        row_limit = min(ws_f.max_row, max_rows_per_sheet)
-        for r in range(1, row_limit + 1):
-            entries: list[str] = []
-            for c in range(1, ws_f.max_column + 1):
-                cell_f = ws_f.cell(r, c)
-                if isinstance(cell_f, MergedCell):
-                    continue
-                raw_f = cell_f.value
-                if raw_f is None:
-                    continue
-                col_let = get_column_letter(c)
-                ref = f"{col_let}{r}"
-                marker = target_map.get((sheet_name, ref), "")
-                tag = f" [{marker}]" if marker else ""
-                if isinstance(raw_f, str) and raw_f.strip().startswith("="):
-                    val_v = ws_v.cell(r, c).value
-                    val_note = f" (val={val_v})" if val_v is not None else ""
-                    entries.append(f"{col_let}={raw_f.strip()}{val_note}{tag}")
-                elif isinstance(raw_f, str):
-                    txt = raw_f.strip().replace("\n", " ")
-                    if txt:
-                        entries.append(f'{col_let}="{txt}"{tag}')
-                else:
-                    entries.append(f"{col_let}={raw_f}{tag}")
-            if entries:
-                lines.append(f"R{r}: " + " | ".join(entries))
-        if len(lines) > 1:
-            sections.append("\n".join(lines))
-
-    return "\n\n".join(sections)
+        return "\n\n".join(sections)
+    finally:
+        wb_f.close()
+        wb_v.close()

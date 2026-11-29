@@ -56,6 +56,8 @@ uv run markval studio pdfs/*.pdf
 
 ## 開発・チェック
 
+各ソースファイルの役割と構成については [docs/architecture.md](docs/architecture.md) を参照してください。
+
 テストは `tmp_path` 上でダミー PDF を生成して実行するため、外部の出典 PDF なしで実行できます。
 
 ```bash

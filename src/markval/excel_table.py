@@ -8,7 +8,7 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from .models import EvidenceRow, MatchStatus
+from .models import EvidenceRow, parse_match_status
 
 COLUMNS: list[tuple[str, str, int]] = [
     ("item_id", "照合ID", 9),
@@ -47,6 +47,7 @@ def write_evidence_table(rows: list[EvidenceRow], out_path: str | Path) -> Path:
     header_fill = PatternFill("solid", fgColor="1E3A5F")
     header_font = Font(name="BIZ UDGothic", size=10, bold=True, color="FFFFFF")
     body_font = Font(name="BIZ UDGothic", size=10)
+    status_font = Font(name="BIZ UDGothic", size=10, bold=True)
     thin = Side(border_style="thin", color="CBD5E1")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
@@ -65,9 +66,8 @@ def write_evidence_table(rows: list[EvidenceRow], out_path: str | Path) -> Path:
         data = row.model_dump()
         row_fill = _STATUS_FILLS.get(row.status, _STATUS_FILLS["UNRESOLVED"])
         for col_idx, (field_name, _, _) in enumerate(COLUMNS, start=1):
-            val = data[field_name]
-            cell = ws.cell(r_idx, col_idx, val)
-            cell.font = body_font
+            cell = ws.cell(r_idx, col_idx, data[field_name])
+            cell.font = status_font if field_name == "status" else body_font
             cell.border = border
             if field_name in ("item_id", "cell_ref", "pdf_page", "status", "unit"):
                 cell.alignment = Alignment(horizontal="center", vertical="center")
@@ -77,7 +77,6 @@ def write_evidence_table(rows: list[EvidenceRow], out_path: str | Path) -> Path:
                 cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
             if field_name == "status":
                 cell.fill = row_fill
-                cell.font = Font(name="BIZ UDGothic", size=10, bold=True)
 
     ws.auto_filter.ref = f"A1:{get_column_letter(len(COLUMNS))}{max(1, len(rows) + 1)}"
     wb.save(path)
@@ -87,64 +86,55 @@ def write_evidence_table(rows: list[EvidenceRow], out_path: str | Path) -> Path:
 def read_evidence_table(xlsx_path: str | Path) -> list[EvidenceRow]:
     """Read back a (potentially human-edited) 3_evidence_table.xlsx into EvidenceRow objects."""
     wb = openpyxl.load_workbook(xlsx_path, data_only=True)
-    ws = wb["根拠整理表"] if "根拠整理表" in wb.sheetnames else wb.active
-    assert ws is not None
+    try:
+        ws = wb["根拠整理表"] if "根拠整理表" in wb.sheetnames else wb.active
+        assert ws is not None
 
-    title_to_field = {title: field for field, title, _ in COLUMNS}
-    field_names = {field for field, _, _ in COLUMNS}
+        title_to_field = {title: field for field, title, _ in COLUMNS}
+        field_names = {field for field, _, _ in COLUMNS}
 
-    header_map: dict[int, str] = {}
-    for c in range(1, ws.max_column + 1):
-        raw = str(ws.cell(1, c).value or "").strip()
-        if raw in title_to_field:
-            header_map[c] = title_to_field[raw]
-        elif raw in field_names:
-            header_map[c] = raw
+        header_map: dict[int, str] = {}
+        for c in range(1, ws.max_column + 1):
+            raw = str(ws.cell(1, c).value or "").strip()
+            if raw in title_to_field:
+                header_map[c] = title_to_field[raw]
+            elif raw in field_names:
+                header_map[c] = raw
 
-    rows: list[EvidenceRow] = []
-    status_map: dict[str, MatchStatus] = {
-        "OK": "OK",
-        "WARN": "WARN",
-        "NG": "NG",
-        "UNRESOLVED": "UNRESOLVED",
-    }
+        rows: list[EvidenceRow] = []
+        for r in range(2, ws.max_row + 1):
+            rec = {f_name: ws.cell(r, c).value for c, f_name in header_map.items()}
+            if not rec.get("item_id") and not rec.get("cell_ref"):
+                continue
 
-    for r in range(2, ws.max_row + 1):
-        rec: dict[str, object] = {}
-        for c, f_name in header_map.items():
-            rec[f_name] = ws.cell(r, c).value
-        if not rec.get("item_id") and not rec.get("cell_ref"):
-            continue
+            raw_page = rec.get("pdf_page")
+            pdf_page: int | None = None
+            if raw_page is not None and str(raw_page).strip():
+                try:
+                    pdf_page = int(float(str(raw_page).strip()))
+                except ValueError:
+                    pdf_page = None
 
-        raw_page = rec.get("pdf_page")
-        pdf_page: int | None = None
-        if raw_page is not None and str(raw_page).strip() != "":
-            try:
-                pdf_page = int(float(str(raw_page).strip()))
-            except ValueError:
-                pdf_page = None
+            sv = rec.get("sheet_value")
+            sheet_val: float | int | str = sv if isinstance(sv, (int, float)) else str(sv or "")
 
-        st = str(rec.get("status") or "UNRESOLVED").strip().upper()
-        status: MatchStatus = status_map.get(st, "UNRESOLVED")
-
-        sv = rec.get("sheet_value")
-        sheet_val: float | int | str = sv if isinstance(sv, (int, float)) else str(sv or "")
-
-        rows.append(
-            EvidenceRow(
-                item_id=str(rec.get("item_id") or f"#{len(rows) + 1}").strip(),
-                sheet_name=str(rec.get("sheet_name") or "").strip(),
-                cell_ref=str(rec.get("cell_ref") or "").strip(),
-                item_label=str(rec.get("item_label") or "").strip(),
-                sheet_value=sheet_val,
-                unit=str(rec.get("unit") or "").strip(),
-                source_pdf=str(rec.get("source_pdf") or "").strip(),
-                pdf_page=pdf_page,
-                doc_page=str(rec.get("doc_page") or "").strip(),
-                anchor_text=str(rec.get("anchor_text") or "").strip(),
-                source_value_text=str(rec.get("source_value_text") or "").strip(),
-                status=status,
-                notes=str(rec.get("notes") or "").strip(),
+            rows.append(
+                EvidenceRow(
+                    item_id=str(rec.get("item_id") or f"#{len(rows) + 1}").strip(),
+                    sheet_name=str(rec.get("sheet_name") or "").strip(),
+                    cell_ref=str(rec.get("cell_ref") or "").strip(),
+                    item_label=str(rec.get("item_label") or "").strip(),
+                    sheet_value=sheet_val,
+                    unit=str(rec.get("unit") or "").strip(),
+                    source_pdf=str(rec.get("source_pdf") or "").strip(),
+                    pdf_page=pdf_page,
+                    doc_page=str(rec.get("doc_page") or "").strip(),
+                    anchor_text=str(rec.get("anchor_text") or "").strip(),
+                    source_value_text=str(rec.get("source_value_text") or "").strip(),
+                    status=parse_match_status(rec.get("status")),
+                    notes=str(rec.get("notes") or "").strip(),
+                )
             )
-        )
-    return rows
+        return rows
+    finally:
+        wb.close()

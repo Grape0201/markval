@@ -2,11 +2,46 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
 MatchStatus = Literal["OK", "WARN", "NG", "UNRESOLVED"]
+
+_VALID_STATUSES: dict[str, MatchStatus] = {
+    "OK": "OK",
+    "WARN": "WARN",
+    "NG": "NG",
+    "UNRESOLVED": "UNRESOLVED",
+}
+
+
+def parse_match_status(raw: object) -> MatchStatus:
+    """Normalize an arbitrary status value into a valid MatchStatus."""
+    key = str(raw or "UNRESOLVED").strip().upper()
+    return _VALID_STATUSES.get(key, "UNRESOLVED")
+
+
+def format_doc_location(doc_page: str, section_hint: str) -> str:
+    """Format a human-readable document page + section string."""
+    parts = [p for p in (f"p.{doc_page}" if doc_page else "", section_hint) if p]
+    return " ".join(parts)
+
+
+def dedupe_candidates(candidates: Sequence[PdfCandidate], max_results: int) -> list[PdfCandidate]:
+    """Deduplicate PDF candidates preserving order and assign sequential C1..Cn IDs."""
+    out: list[PdfCandidate] = []
+    seen: set[tuple[str, int, str, str]] = set()
+    for cand in candidates:
+        key = (cand.pdf_name, cand.pdf_page, cand.anchor_text, cand.matched_token)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cand.model_copy(update={"cand_id": f"C{len(out) + 1}"}))
+        if len(out) >= max_results:
+            break
+    return out
 
 
 class SheetInputCell(BaseModel):
