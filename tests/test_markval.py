@@ -393,42 +393,13 @@ def test_color_grouping_selector_and_llm_context(tmp_path: Path, monkeypatch: py
     assert enriched[0].context_note == "ICRP Pub.107"
 
 
-def test_openai_api_key_required_and_client_called(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from typer.testing import CliRunner
-
-    from markval.cli import app
-
+def test_openai_api_key_optional_and_client_called(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MARKVAL_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
 
-    with pytest.raises(llm_mod.MissingApiKeyError):
-        llm_mod.resolve_api_key()
-
-    cell = SheetInputCell(
-        item_id="#1",
-        sheet_name="S1",
-        cell_ref="B2",
-        row_label="Co-60",
-        col_label="半減期",
-        raw_value=5.2713,
-        numeric_value=5.2713,
-        unit="y",
-    )
-    with pytest.raises(llm_mod.MissingApiKeyError):
-        llm_mod.match_cells_with_local_llm([(cell, [])])
-
-    xlsx_path = tmp_path / "dummy.xlsx"
-    openpyxl.Workbook().save(xlsx_path)
-    pdf_path = tmp_path / "dummy.pdf"
-    doc = fitz.open()
-    doc.new_page()
-    doc.save(pdf_path)
-    doc.close()
-
-    runner = CliRunner()
-    res = runner.invoke(app, ["match", str(xlsx_path), str(pdf_path)])
-    assert res.exit_code == 1
-    assert "API key is required" in res.output
+    assert llm_mod.resolve_api_key() == "EMPTY"
+    assert llm_mod.resolve_api_key("") == "EMPTY"
+    assert llm_mod.resolve_api_key("  ") == "EMPTY"
 
     captured: dict[str, object] = {}
 

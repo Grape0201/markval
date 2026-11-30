@@ -35,17 +35,13 @@ class MissingApiKeyError(ValueError):
 
 
 def resolve_api_key(api_key: str | None = None) -> str:
-    """Resolve API key from explicit argument or environment variables, raising if missing."""
+    """Resolve API key from explicit argument or environment variables, defaulting to 'EMPTY'."""
     key = (
         api_key
         if api_key is not None
         else (os.environ.get("MARKVAL_API_KEY") or os.environ.get("OPENAI_API_KEY") or "")
     ).strip()
-    if not key:
-        raise MissingApiKeyError(
-            "API key is required. Set MARKVAL_API_KEY or OPENAI_API_KEY, or pass --api-key."
-        )
-    return key
+    return key or "EMPTY"
 
 _UNIT_SCALE_FACTORS = (0.01, 100.0, 0.001, 1000.0, 1e-6, 1e6, 1e-9, 1e9)
 
