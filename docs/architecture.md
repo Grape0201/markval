@@ -23,7 +23,7 @@ flowchart LR
     LIB --> PS
 
     SI & PS & LIB & LLM & ET & HL & SS --> MD["models.py<br/>(Pydantic モデル)"]
-    SI & PS & LIB & LLM & SS --> TU["text_utils.py<br/>(正規化・数値/核種解析)"]
+    SI & PS & LIB & LLM & SS --> TU["text_utils.py<br/>(正規化・数値/アンカー解析)"]
 ```
 
 ## 各ソースファイルの役割
@@ -32,7 +32,7 @@ flowchart LR
 | --- | --- | --- |
 | [`__init__.py`](../src/markval/__init__.py) | パッケージのメタ情報（バージョン定義）。 | `__version__` |
 | [`models.py`](../src/markval/models.py) | ドメイン全体のデータモデルと共通ヘルパー。セル情報、PDF候補、根拠整理表の行、文献ライブラリ JSON のスキーマを定義する。 | `SheetInputCell`, `ColorGroup`, `PdfCandidate`, `EvidenceRow`, `CuratedRecord`, `SourceLibraryDoc`, `parse_match_status`, `format_doc_location`, `dedupe_candidates` (`pydantic`) |
-| [`text_utils.py`](../src/markval/text_utils.py) | PDF・Excel 間で共有する純粋なテキスト正規化、数値パース（指数・`×10`・全角ダッシュ対応）、単位スケール比較、核種・エネルギーアンカー抽出。外部 I/O を持たない。 | `normalize_text`, `normalize_compact`, `parse_pdf_number`, `parse_cell_float`, `match_numeric_with_scales`, `canonical_nuclide`, `extract_anchors_from_label` |
+| [`text_utils.py`](../src/markval/text_utils.py) | PDF・Excel 間で共有する純粋なテキスト正規化、数値パース（指数・`×10`・全角ダッシュ対応）、単位スケール比較、汎用アンカー抽出。外部 I/O を持たない。 | `normalize_text`, `normalize_compact`, `parse_pdf_number`, `parse_cell_float`, `match_numeric_with_scales`, `extract_anchors_from_label` |
 | [`sheet_inspector.py`](../src/markval/sheet_inspector.py) | `.xlsx` から数式以外の定数数値セルを抽出し、塗りつぶし色（RGB / Indexed / Theme+Tint）ごとにグルーピング・絞り込みを行う。また、LLM が文脈を読み取るためのシート全体テキストダンプを生成する。 | `group_dataonly_cells_by_color`, `resolve_color_selectors`, `inspect_workbook`, `dump_workbook_context` (`openpyxl`) |
 | [`pdf_search.py`](../src/markval/pdf_search.py) | PyMuPDF で出典 PDF の単語座標を行単位にクラスタリングし、インメモリ索引を構築する。数値の逆引き・単位換算・アンカー照合による候補スコアリングと、ハイライト描画用の正確な BBox 特定（`locate_evidence_rect`）を担う。 | `extract_page_lines`, `PdfCorpusIndex`, `locate_evidence_rect` (`pymupdf`) |
 | [`library.py`](../src/markval/library.py) | 文献ごとのキュレーション済み JSON ライブラリ（`library/<文献名>.json`）のドラフト自動生成、読み書き、および確定済みレコード・備考を優先した候補検索を行う。 | `build_library_draft`, `load_library_doc`, `save_library_doc`, `load_all_libraries`, `search_libraries_for_cell` (`pymupdf`) |

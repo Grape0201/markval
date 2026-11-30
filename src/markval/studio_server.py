@@ -176,6 +176,7 @@ class StudioState:
             "raw_text": norm_spaced,
             "token": token,
             "numeric_value": num,
+            "normalized_anchor": nuc or norm_spaced,
             "canonical_nuclide": nuc,
         }
 

@@ -36,10 +36,11 @@ __all__ = [
 ]
 
 _SECTION_RE = re.compile(
-    r"^(別表第\s*[一二三四五六七八九十0-9]+[^\n]*|表\s*[A-Z0-9.．]+[^\n]*|\d+(?:\.\d+)+\s+[^\n]+)"
+    r"^((?:別表|付表|表)\s*(?:第\s*[一二三四五六七八九十0-9]+|[A-Z0-9.．\-]+)[^\n]*|Table\s+[A-Z0-9.\-]+[^\n]*|第\s*[一二三四五六七八九十0-9]+\s*[章節条][^\n]*|\d+(?:\.\d+)+\s+[^\n]+)",
+    re.IGNORECASE,
 )
 _ROMAN_OR_INT_RE = re.compile(r"^([ivxlcdm]+|\d{1,4})$", re.IGNORECASE)
-_GEOM_RE = re.compile(r"\b(AP|PA|LLAT|RLAT|ROT|ISO)\b")
+_META_TOKEN_RE = re.compile(r"[A-Za-z0-9]{2,}|[ァ-ヶー]{2,}|[一-龥]{2,}")
 
 
 @dataclass
@@ -173,18 +174,15 @@ class PdfCorpusIndex:
                 lines = extract_page_lines(page)
                 num_spans = _extract_num_spans(lines)
 
-                if p_idx < 5 or len(meta_parts) < 6:
+                if p_idx < 3 or len(meta_parts) < 6:
                     for ln in lines[:6]:
                         nt = normalize_text(ln.text)
-                        if (
-                            any(k in nt for k in ("ICRP Publication", "数量等を定める", "実効線量換算係数", "核壊変"))
-                            and nt not in meta_parts
-                        ):
-                            meta_parts.append(nt[:80])
+                        if 4 <= len(nt) <= 80 and parse_pdf_number(nt) is None and nt not in meta_parts:
+                            meta_parts.append(nt)
 
                 doc_page = self._detect_doc_page(lines, page.rect.height)
                 section_hint = self._detect_section(lines)
-                if section_hint.startswith("別表第"):
+                if section_hint and any(section_hint.startswith(p) for p in ("別表", "付表", "表", "Table")):
                     carry_section = section_hint
                 elif not section_hint and carry_section and lines:
                     section_hint = f"{carry_section}（続）"
@@ -205,8 +203,6 @@ class PdfCorpusIndex:
         for line in lines[:3]:
             if line.y0 > page_height * 0.14:
                 break
-            if "ICRP Publication" in line.text and len(line.words) <= 4:
-                continue
             non_empty = [ws for ws in line.words if ws.norm]
             if not non_empty:
                 continue
@@ -225,13 +221,15 @@ class PdfCorpusIndex:
                 continue
             s = re.sub(r"（続）|\(続\)", "", m.group(1)).strip()
             if idx + 1 < len(lines):
-                nxt = normalize_text(lines[idx + 1].text)
+                nxt_line = lines[idx + 1]
+                nxt = normalize_text(nxt_line.text)
                 if (
                     nxt
-                    and len(nxt) <= 50
+                    and len(nxt) <= 45
+                    and len(nxt_line.words) <= 4
                     and not _SECTION_RE.match(nxt)
                     and parse_pdf_number(nxt.split()[0]) is None
-                    and any(k in nxt for k in ("単位", "実効線量", "数量", "濃度", "空気カーマ", "表面密度"))
+                    and any(k in nxt for k in ("単位", "一覧", "定数", "係数", "基準", "仕様", "(", "（"))
                 ):
                     s = f"{s} {nxt}"
             if s not in sections:
@@ -239,53 +237,63 @@ class PdfCorpusIndex:
         return " / ".join(sections[:2])
 
     def _source_alignment_bonus(self, cell_ctx: str, cell_unit: str, pdf_name: str, pg: IndexedPage) -> float:
-        """Boost candidates from the PDF / table matching source, physical quantity, or unit hints in the sheet."""
+        """Boost candidates from the PDF / table matching source metadata, section, or unit hints in the sheet."""
         ctx = normalize_compact(cell_ctx)
         u_norm = normalize_compact(cell_unit)
-        doc_meta = normalize_compact(self.doc_meta_by_pdf.get(pdf_name, pdf_name))
+        doc_meta = normalize_text(self.doc_meta_by_pdf.get(pdf_name, pdf_name))
         sec = normalize_compact(pg.section_hint)
         bonus = 0.0
 
         stem_cmp = normalize_compact(Path(pdf_name).stem)
-        if len(stem_cmp) >= 4 and stem_cmp in ctx:
+        if len(stem_cmp) >= 3 and stem_cmp in ctx:
             bonus += 60.0
 
-        for pub_num in ("107", "116", "74"):
-            if (
-                any(f"{p}{pub_num}" in ctx for p in ("pub.", "pub", "p", "publication"))
-                and pub_num in doc_meta
-            ):
-                bonus += 55.0
-        if any(k in ctx for k in ("数量告示", "告示", "下限数量", "下限濃度", "別表第")) and (
-            "数量等を定める" in doc_meta or "別表第" in sec
-        ):
-            bonus += 50.0
-        if any(k in ctx for k in ("半減期", "分岐比", "壊変", "放出率")) and ("107" in doc_meta or "壊変" in doc_meta):
-            bonus += 30.0
-        if any(k in ctx for k in ("換算係数", "フルエンス", "ジオメトリ")) and ("116" in doc_meta or "実効線量換算係数" in doc_meta):
-            bonus += 35.0
+        meta_hits = 0
+        for tok in dict.fromkeys(_META_TOKEN_RE.findall(doc_meta)):
+            tok_cmp = normalize_compact(tok)
+            if len(tok_cmp) >= 3 and tok_cmp in ctx:
+                meta_hits += 1
+        if meta_hits:
+            bonus += min(meta_hits * 20.0, 55.0)
 
-        if "psv" in u_norm or "psv" in ctx:
-            bonus += 45.0 if "psv" in sec else (-25.0 if "sv/gy" in sec else 0.0)
-        if "sv/gy" in u_norm or "空気カーマ" in ctx:
-            bonus += 45.0 if ("sv/gy" in sec or "空気カーマ" in sec) else (-25.0 if "psv" in sec else 0.0)
-        if any(k in ctx for k in ("下限数量", "下限濃度", "別表第一", "別表第1")) or u_norm in ("bq", "kbq", "mbq", "gbq", "bq/g"):
-            if "別表第一" in sec or "数量及び濃度" in sec:
-                bonus += 35.0
-            elif "別表第2" in sec or "空気中" in sec:
-                bonus -= 15.0
+        sec_hits = 0
+        for tok in dict.fromkeys(_META_TOKEN_RE.findall(pg.section_hint)):
+            tok_cmp = normalize_compact(tok)
+            if len(tok_cmp) >= 2 and tok_cmp in ctx:
+                sec_hits += 1
+        if sec_hits:
+            bonus += min(sec_hits * 18.0, 45.0)
+
+        if u_norm and len(u_norm) >= 2:
+            header_cmp = normalize_compact(" ".join(ln.text for ln in pg.lines[:8]))
+            if u_norm in sec or u_norm in header_cmp:
+                bonus += 30.0
 
         return bonus
 
     @staticmethod
-    def _find_geometry_x(pg: IndexedPage, target_geom: str) -> float | None:
-        if not target_geom:
+    def _find_column_x(pg: IndexedPage, cell: SheetInputCell) -> float | None:
+        """Locate the X center of a header column matching cell.col_label or cell.unit."""
+        col_tokens = [
+            normalize_compact(t)
+            for t in re.split(r"[\s/|｜・,，、()（）\[\]［］]+", normalize_text(f"{cell.col_label} {cell.unit}"))
+            if len(normalize_compact(t)) >= 2
+        ]
+        if not col_tokens:
             return None
+
+        best_x: float | None = None
+        best_len = 0
         for hdr_ln in pg.lines[:8]:
             for hw in hdr_ln.words:
-                if hw.norm == target_geom:
-                    return (hw.rect.x0 + hw.rect.x1) * 0.5
-        return None
+                hw_cmp = normalize_compact(hw.norm).strip("()（）[]［］")
+                if not hw_cmp:
+                    continue
+                for tok in col_tokens:
+                    if hw_cmp == tok and len(tok) > best_len:
+                        best_len = len(tok)
+                        best_x = (hw.rect.x0 + hw.rect.x1) * 0.5
+        return best_x
 
     @staticmethod
     def _find_anchor_lines(
@@ -332,9 +340,7 @@ class PdfCorpusIndex:
         anchor_lines: dict[int, str],
         has_anchors: bool,
         scales: list[tuple[float, str]],
-        geom_x: float | None,
-        wants_qty: bool,
-        wants_conc: bool,
+        col_x: float | None,
         seen_keys: set[tuple[str, int, int, str]],
     ) -> list[tuple[float, PdfCandidate]]:
         target_num = cell.numeric_value
@@ -342,12 +348,10 @@ class PdfCorpusIndex:
             return []
 
         scored: list[tuple[float, PdfCandidate]] = []
-        is_beppyo1 = "別表第一" in pg.section_hint or "数量及び濃度" in pg.section_hint
-        unit_l = cell.unit.strip().lower()
 
         for ws in pg.num_spans:
             assert ws.num is not None
-            # Do not match the row's own energy anchor token as a value
+            # Do not match the row's own numeric anchor token (e.g. energy or size key) as a value
             if (
                 ws.line_idx in anchor_lines
                 and pg.lines[ws.line_idx].words
@@ -361,11 +365,11 @@ class PdfCorpusIndex:
                 continue
             best_rel, scale_tag = matched
 
-            # Check if an anchor is on the same line or within 3 lines below (for daughter rows)
+            # Check if an anchor is on the same line or within 3 lines below (for multi-line / sub-item blocks)
             matched_anchor = ""
             anchor_dist = 999
             for al_idx, a_str in anchor_lines.items():
-                max_d = 3 if canonical_nuclide(a_str) is not None else 0
+                max_d = 3 if canonical_nuclide(a_str) is not None else 1
                 dist = ws.line_idx - al_idx
                 if 0 <= dist <= max_d and dist < anchor_dist:
                     anchor_dist = dist
@@ -394,26 +398,12 @@ class PdfCorpusIndex:
             if matched_anchor:
                 score += 200.0 - anchor_dist * 6.0
             if scale_tag:
-                if is_beppyo1 and (
-                    (unit_l == "kbq" and "base→k" in scale_tag)
-                    or (unit_l == "mbq" and "base→M" in scale_tag)
-                    or (unit_l == "gbq" and "base→G" in scale_tag)
-                ):
-                    score += 5.0
-                else:
-                    score -= 25.0
-            if "表" in pg.section_hint:
+                score -= 25.0
+            if any(k in pg.section_hint for k in ("表", "別表", "付表", "Table")):
                 score += 10.0
 
-            if is_beppyo1 and (wants_qty or wants_conc):
-                row_nums = [s for s in pg.num_spans if s.line_idx == ws.line_idx]
-                if len(row_nums) >= 2:
-                    if wants_qty:
-                        score += 22.0 if ws.rect == row_nums[0].rect else -15.0
-                    elif wants_conc:
-                        score += 22.0 if ws.rect == row_nums[-1].rect else -15.0
-            if geom_x is not None and abs((ws.rect.x0 + ws.rect.x1) * 0.5 - geom_x) <= 28.0:
-                score += 22.0
+            if col_x is not None and abs((ws.rect.x0 + ws.rect.x1) * 0.5 - col_x) <= 32.0:
+                score += 24.0
 
             inferred_anchor = matched_anchor
             if not inferred_anchor:
@@ -461,7 +451,8 @@ class PdfCorpusIndex:
         col_header = ""
         for hdr_ln in pg.lines[:8]:
             ht = normalize_text(hdr_ln.text)
-            if ("AP" in ht and "ISO" in ht) or ("数量(Bq)" in ht and "濃度" in ht):
+            text_words = [w for w in hdr_ln.words if w.num is None and len(w.norm) >= 2]
+            if len(text_words) >= 3 and len(ht) <= 120:
                 col_header = f"[列: {ht}] "
                 break
 
@@ -480,7 +471,7 @@ class PdfCorpusIndex:
             ]
             rep_tok = block_nums[0].norm if block_nums else a_str
             rep_val = block_nums[0].num if block_nums else None
-            score = 140.0 + (15.0 if "表" in pg.section_hint else 0.0) + src_bonus
+            score = 140.0 + (15.0 if any(k in pg.section_hint for k in ("表", "別表", "付表", "Table")) else 0.0) + src_bonus
             scored.append(
                 (
                     score,
@@ -505,22 +496,18 @@ class PdfCorpusIndex:
     def find_candidates_for_cell(self, cell: SheetInputCell, max_results: int = 6) -> list[PdfCandidate]:
         """Combine anchor lookup + numeric reverse lookup across one or more reference PDFs."""
         cell_ctx = f"{cell.row_label} {cell.col_label} {cell.context_note}"
-        anchors = extract_anchors_from_label(cell_ctx)
+        anchor_src = cell.row_label.strip() or cell.col_label.strip()
+        anchors = extract_anchors_from_label(anchor_src)
         anchor_specs = [
             (a, normalize_compact(a), nuc := canonical_nuclide(a), parse_pdf_number(a) if nuc is None else None)
             for a in anchors
         ]
 
-        u_cmp = normalize_compact(f"{cell.unit} {cell.col_label}")
-        geom_m = _GEOM_RE.search(cell_ctx)
-        target_geom = geom_m.group(1) if geom_m else ""
-        wants_conc = "濃度" in cell.col_label or "bq/g" in u_cmp
-        wants_qty = "数量" in cell.col_label and not wants_conc
-
+        u_raw = f"{cell.unit} {cell.col_label}"
         scales = list(BASE_NUMERIC_SCALES)
-        if any(k in u_cmp for k in ("mbq", "msv")):
+        if re.search(r"(?:^|[^A-Za-z])(?:M|mega)[A-Za-z]", u_raw) or "百万" in u_raw:
             scales.extend([(1e-6, "base→M"), (1e6, "M→base")])
-        if "gbq" in u_cmp:
+        if re.search(r"(?:^|[^A-Za-z])(?:G|giga)[A-Za-z]", u_raw) or "十億" in u_raw:
             scales.extend([(1e-9, "base→G"), (1e9, "G→base")])
 
         scored: list[tuple[float, PdfCandidate]] = []
@@ -530,7 +517,7 @@ class PdfCorpusIndex:
             pdf_path = str(self.path_by_name[pdf_name])
             for pg in pages:
                 src_bonus = self._source_alignment_bonus(cell_ctx, cell.unit, pdf_name, pg)
-                geom_x = self._find_geometry_x(pg, target_geom)
+                col_x = self._find_column_x(pg, cell)
                 anchor_lines = self._find_anchor_lines(pg, anchor_specs)
 
                 scored.extend(
@@ -543,9 +530,7 @@ class PdfCorpusIndex:
                         anchor_lines=anchor_lines,
                         has_anchors=bool(anchors),
                         scales=scales,
-                        geom_x=geom_x,
-                        wants_qty=wants_qty,
-                        wants_conc=wants_conc,
+                        col_x=col_x,
                         seen_keys=seen_keys,
                     )
                 )

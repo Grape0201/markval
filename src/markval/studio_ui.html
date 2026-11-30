@@ -317,7 +317,7 @@
       <div class="meta-bar">
         <div>
           <label class="field-label">文献カテゴリ</label>
-          <input id="docCategory" type="text" placeholder="例: ICRP Pub.107" />
+          <input id="docCategory" type="text" placeholder="例: 材料規格 / 設計基準 / 統計資料" />
         </div>
         <div>
           <button id="verifyPageBtn">表示中を確定</button>
@@ -334,7 +334,7 @@
             <label style="display:flex; align-items:center; gap:4px; white-space:nowrap; cursor:pointer;">
               <input id="filterUnverifiedChk" type="checkbox" style="width:auto;" /> 未確定のみ
             </label>
-            <input id="searchInput" type="text" placeholder="検索（核種・トークン・備考...）" style="max-width:220px;" />
+            <input id="searchInput" type="text" placeholder="検索（アンカー・項目・トークン・備考...）" style="max-width:220px;" />
           </div>
           <div style="display:flex; gap:6px;">
             <button id="delRecordBtn" class="danger">削除</button>
@@ -383,38 +383,38 @@
           </div>
           <div class="span-2">
             <label class="field-label">セクション / 表名</label>
-            <input id="fSection" type="text" placeholder="例: 表A.1 核種壊変データ" />
+            <input id="fSection" type="text" placeholder="例: 表3.1 材料定数一覧" />
           </div>
 
           <div>
             <label class="field-label">アンカー (正規化)</label>
-            <input id="fAnchor" type="text" class="mono" placeholder="例: Co-60" />
+            <input id="fAnchor" type="text" class="mono" placeholder="例: SS400" />
           </div>
           <div>
             <label class="field-label">PDF表記アンカー</label>
-            <input id="fRawAnchor" type="text" class="mono" placeholder="例: 60Co" />
+            <input id="fRawAnchor" type="text" class="mono" placeholder="例: SS400" />
           </div>
           <div>
-            <label class="field-label">物理量 / 列の意味</label>
-            <input id="fQuantity" type="text" placeholder="例: 半減期, 下限数量, AP" />
+            <label class="field-label">項目 / 列の意味</label>
+            <input id="fQuantity" type="text" placeholder="例: 降伏点, ヤング率, 安全率" />
           </div>
           <div>
             <label class="field-label">単位</label>
-            <input id="fUnit" type="text" placeholder="例: y, d, Bq, pSv·cm²" />
+            <input id="fUnit" type="text" placeholder="例: MPa, kN/m², kg/m³, %" />
           </div>
 
           <div class="span-2">
             <label class="field-label">PDF表記トークン (source_token)</label>
-            <input id="fToken" type="text" class="mono" placeholder="例: 9.4399E‒01" />
+            <input id="fToken" type="text" class="mono" placeholder="例: 245" />
           </div>
           <div class="span-2">
             <label class="field-label">数値 (numeric_value)</label>
-            <input id="fNumeric" type="text" class="mono" placeholder="例: 0.94399" />
+            <input id="fNumeric" type="text" class="mono" placeholder="例: 245" />
           </div>
 
           <div class="span-4">
             <label class="field-label">備考欄 (どういう時に使うか／曖昧な候補が複数ある際のLLM判断指針)</label>
-            <textarea id="fNotes" rows="2" placeholder="例: Cs-137の娘核種Ba-137mの分岐比。平衡計算で0.944として使われる。"></textarea>
+            <textarea id="fNotes" rows="2" placeholder="例: 板厚16mm以下の降伏点。構造計算で基準強度F値として参照。"></textarea>
           </div>
         </div>
       </div>
@@ -797,7 +797,7 @@
           rec.anchor_bbox = res.bbox;
           if (res.raw_text) {
             rec.raw_anchor = res.raw_text;
-            rec.anchor_text = res.canonical_nuclide || res.raw_text;
+            rec.anchor_text = res.normalized_anchor || res.canonical_nuclide || res.raw_text;
           }
           toast(`アンカーBBoxを更新: "${rec.anchor_text}"`);
         }

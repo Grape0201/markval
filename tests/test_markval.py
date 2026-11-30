@@ -75,8 +75,10 @@ def test_parse_pdf_number_variants() -> None:
     assert parse_pdf_number("7.0×10－7") == pytest.approx(7.0e-7)
     assert parse_pdf_number("1×10⁴") == pytest.approx(1e4)
     assert parse_pdf_number("<E‒04") is None
-    assert extract_anchors_from_label("137Cs (セシウム)") == ["Cs-137"]
-    assert extract_anchors_from_label("Co-60 代表γ線 | 1.33 MeV | AP") == ["Co-60", "1.33"]
+    assert "Cs-137" in extract_anchors_from_label("137Cs (セシウム)")
+    assert "SS400" in extract_anchors_from_label("SS400 / 降伏点")
+    assert "20" in extract_anchors_from_label("20 ℃ / 粘性係数")
+    assert {"Co-60", "1.33"}.issubset(extract_anchors_from_label("Co-60 代表γ線 | 1.33 MeV | AP"))
     assert canonical_nuclide("60Co") == "Co-60"
     assert canonical_nuclide("137ｍBa") == "Ba-137m"
     assert canonical_nuclide("241Aｍ") == "Am-241"
@@ -561,3 +563,74 @@ def test_llm_extract_and_match_one_cell_at_a_time(monkeypatch: pytest.MonkeyPatc
     assert "[#2]" in match_prompts[1] and "[#1]" not in match_prompts[1]
     assert [r.status for r in rows] == ["OK", "OK"]
     assert [r.anchor_text for r in rows] == ["Co-60", "Cs-137"]
+
+
+def test_generic_structural_domain_lookup_and_render(tmp_path: Path) -> None:
+    """Verify domain-agnostic lookup, column header alignment, and rendering for structural steel specs."""
+    spec_pdf = tmp_path / "JIS_G3101_sample.pdf"
+    doc = fitz.open()
+    p1 = doc.new_page()
+    p1.insert_text((72, 48), "JIS G 3101 一般構造用圧延鋼材 規格表", fontsize=12)
+    p1.insert_text((72, 80), "表1 機械的性質", fontsize=11)
+    p1.insert_text((72, 108), "種類      降伏点(MPa)    引張強さ(MPa)    ヤング率(GPa)")
+    p1.insert_text((72, 136), "SS400     245            400              205")
+    p1.insert_text((72, 164), "SM490A    325            490              205")
+    doc.save(spec_pdf)
+    doc.close()
+
+    calc_xlsx = tmp_path / "beam_calc.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "梁断面算定"
+    ws["A1"] = "鋼種"
+    ws["B1"] = "降伏点 (MPa)"
+    ws["C1"] = "ヤング率 (GPa)"
+    ws["A2"] = "SS400"
+    ws["B2"] = 245
+    ws["C2"] = 205
+    ws["B2"].fill = PatternFill("solid", fgColor="FFF2CC")
+    ws["C2"].fill = PatternFill("solid", fgColor="FFF2CC")
+    wb.save(calc_xlsx)
+
+    corpus = PdfCorpusIndex([spec_pdf])
+    c_yield = SheetInputCell(
+        item_id="#1",
+        sheet_name="梁断面算定",
+        cell_ref="B2",
+        row_label="SS400",
+        col_label="降伏点",
+        unit="MPa",
+        raw_value=245,
+        numeric_value=245.0,
+        context_note="JIS G 3101",
+    )
+    c_young = SheetInputCell(
+        item_id="#2",
+        sheet_name="梁断面算定",
+        cell_ref="C2",
+        row_label="SS400",
+        col_label="ヤング率",
+        unit="GPa",
+        raw_value=205,
+        numeric_value=205.0,
+        context_note="JIS G 3101",
+    )
+
+    cands_yield = corpus.find_candidates_for_cell(c_yield)
+    cands_young = corpus.find_candidates_for_cell(c_young)
+    assert cands_yield and cands_yield[0].matched_token == "245"
+    assert cands_yield[0].anchor_text == "SS400"
+    assert cands_young and cands_young[0].matched_token == "205"
+
+    rows = [
+        deterministic_fallback_row(c_yield, cands_yield),
+        deterministic_fallback_row(c_young, cands_young),
+    ]
+    assert all(r.status == "OK" for r in rows)
+
+    out_dir = tmp_path / "out_generic"
+    summary = render_all_deliverables(calc_xlsx, rows, [spec_pdf], out_dir, with_previews=False)
+    assert summary.marked_sheet_pdf is not None and summary.marked_sheet_pdf.exists()
+    assert len(summary.marked_source_pdfs) == 1
+    assert summary.marked_source_pdfs[0].exists()

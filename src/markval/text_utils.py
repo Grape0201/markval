@@ -1,4 +1,4 @@
-"""Pure text normalization, numeric/unit-scale parsing, and nuclide anchor extraction."""
+"""Pure text normalization, numeric/unit-scale parsing, and generic anchor extraction."""
 
 from __future__ import annotations
 
@@ -16,7 +16,18 @@ _PLAIN_NUM_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 _TIMES10_RE = re.compile(
     r"^([+-]?\d+(?:\.\d+)?)\s*[×xX✕]\s*10(?:\^([+-]?\d{1,2})|([+-]\d{1,2})|(\d{1,2}))$"
 )
-_ENERGY_ANCHOR_RE = re.compile(r"(?<![A-Za-z0-9.-])(\d+(?:\.\d+)?)\s*(MeV|keV)\b", re.IGNORECASE)
+_UNIT_NUM_ANCHOR_RE = re.compile(
+    r"(?<![A-Za-z0-9.-])(\d+(?:\.\d+)?)\s*(MeV|keV|GeV|mm|cm|km|m|kg|mg|g|MPa|kPa|GPa|Pa|kN|N|kHz|MHz|GHz|Hz|kW|MW|W|mV|kV|V|mA|A|℃|°C|K)\b",
+    re.IGNORECASE,
+)
+_LABEL_SPLIT_RE = re.compile(r"[\s/|｜・,，、()（）\[\]［］:：;；]+")
+_PURE_UNIT_TOKENS: frozenset[str] = frozenset({
+    "mm", "cm", "m", "km", "mg", "g", "kg", "t", "pa", "kpa", "mpa", "gpa",
+    "n", "kn", "mn", "hz", "khz", "mhz", "ghz", "w", "kw", "mw", "v", "mv", "kv",
+    "a", "ma", "s", "ms", "min", "h", "hr", "d", "y", "yr", "bq", "kbq", "mbq", "gbq",
+    "sv", "msv", "usv", "gy", "psv", "mev", "kev", "gev", "c", "k", "j", "kj", "mj",
+    "%", "％", "円", "千円", "万円", "億円", "個", "本", "枚", "回", "件",
+})
 
 COMMON_UNANCHORED_NUMBERS: frozenset[float] = frozenset(
     {0.0, 1.0, 2.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6, 1e7}
@@ -26,8 +37,8 @@ BASE_NUMERIC_SCALES: tuple[tuple[float, str], ...] = (
     (1.0, ""),
     (0.01, "%→ratio"),
     (100.0, "ratio→%"),
-    (1000.0, "MeV→keV/k→base"),
-    (0.001, "keV→MeV/base→k"),
+    (1000.0, "k→base"),
+    (0.001, "base→k"),
 )
 
 EXTENDED_NUMERIC_SCALES: tuple[tuple[float, str], ...] = (
@@ -68,7 +79,7 @@ def normalize_text(s: str) -> str:
     """Normalize superscripts, dashes, PUA glyphs, and whitespace for PDF/sheet comparison."""
     # Preserve superscript powers of 10 before NFKC collapses '10⁴' -> '104'
     s = _SUP_EXP_AFTER_10_RE.sub(lambda m: f"10^{m.group(1).translate(_SUPERSCRIPT_MAP)}", s)
-    s = s.replace("\ue43c", "/")  # Morisawa PUA slash in ICRP Japanese PDFs (e.g. 'Sv/Gy')
+    s = s.replace("\ue43c", "/")  # Morisawa PUA slash glyph seen in some Japanese PDFs
     s = unicodedata.normalize("NFKC", s)
     s = _DASH_RE.sub("-", s)
     s = s.replace("\ufeff", "").replace("\u00a0", " ").replace("\u2009", " ").replace("\u3000", " ")
@@ -166,7 +177,7 @@ def canonical_nuclide(token: str) -> str | None:
 
 
 def extract_anchors_from_label(text: str) -> list[str]:
-    """Extract canonical nuclide IDs and photon/particle energy keys (e.g. '0.662' from '0.662 MeV')."""
+    """Extract domain-agnostic anchors (identifiers, unit-qualified values, keywords, and optional nuclide IDs)."""
     norm = normalize_text(text)
     anchors: list[str] = []
 
@@ -174,32 +185,41 @@ def extract_anchors_from_label(text: str) -> list[str]:
         if a and a not in anchors:
             anchors.append(a)
 
-    # 1. Sym-Mass[m] (e.g. Co-60, Ba-137m)
+    # 1. Nuclide IDs (domain-specific convenience when radiation sheets are checked)
     for m in re.finditer(r"(?<![A-Za-z])([A-Z][a-z]?)\s*-\s*(\d{1,3}[mnqp]?)(?![A-Za-z0-9])", norm):
         if m.group(1) in _ELEMENT_SYMBOLS:
             _add(f"{m.group(1)}-{m.group(2)}")
-    # 2. Mass[m]Sym (e.g. 137Cs, 137mBa, 60Co — require no space for 1-letter symbols to avoid '5 y' or '1 m')
     for m in re.finditer(r"(?<![A-Za-z0-9.])(\d{1,3})([mnqp]?)(\s*)([A-Z][a-z]?)(?![A-Za-z0-9])", norm):
         mass, iso, sp, sym = m.group(1), m.group(2), m.group(3), m.group(4)
         if sym in _ELEMENT_SYMBOLS and (not sp or len(sym) == 2):
             _add(f"{sym}-{mass}{iso}")
-    # 3. Compact SymMass[m] (e.g. Cs137, Co60)
     for m in re.finditer(r"(?<![A-Za-z])([A-Z][a-z]?)(\d{1,3}[mnqp]?)(?![A-Za-z0-9])", norm):
         if m.group(1) in _ELEMENT_SYMBOLS:
             _add(f"{m.group(1)}-{m.group(2)}")
-    # 4. Japanese nuclide names (e.g. コバルト60, セシウム-137, トリチウム)
     if "トリチウム" in norm:
         _add("H-3")
     for jp_name, sym in _JP_ELEMENT_MAP.items():
         if "-" not in sym and jp_name in norm:
             for m in re.finditer(rf"{re.escape(jp_name)}\s*-?\s*(\d{{1,3}}[mnqp]?)", norm):
                 _add(f"{sym}-{m.group(1)}")
-    # 5. Energy anchors (e.g. '0.662 MeV', '1.33 MeV', '511 keV' -> MeV string) for energy-indexed tables
-    for m in _ENERGY_ANCHOR_RE.finditer(norm):
+
+    # 2. Unit-qualified numeric anchors (e.g. '0.662 MeV', '511 keV', '20 ℃', '100 mm')
+    for m in _UNIT_NUM_ANCHOR_RE.finditer(norm):
         raw_num, unit = m.group(1), m.group(2).lower()
-        val = float(raw_num) * (0.001 if unit == "kev" else 1.0)
-        _add(f"{val:g}" if unit == "kev" else raw_num)
         if unit == "kev":
-            _add(raw_num)
+            val = float(raw_num) * 0.001
+            _add(f"{val:g}")
+        _add(raw_num)
+
+    # 3. General alphanumeric codes, material grades, standards, and descriptive tokens
+    for tok in _LABEL_SPLIT_RE.split(norm):
+        t = tok.strip(".-_*＊†‡§")
+        if len(t) < 2:
+            continue
+        if t.lower() in _PURE_UNIT_TOKENS:
+            continue
+        if parse_pdf_number(t) is not None:
+            continue
+        _add(t)
 
     return anchors

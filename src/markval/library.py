@@ -42,13 +42,7 @@ def compute_pdf_sha256(pdf_path: Path) -> str:
 
 
 def _infer_category(meta_text: str, stem: str) -> str:
-    combined = f"{stem} {meta_text}"
-    if "107" in combined:
-        return "ICRP Pub.107"
-    if "116" in combined:
-        return "ICRP Pub.116"
-    if "数量等を定める" in combined or "suryo" in stem.lower():
-        return "数量告示"
+    del meta_text
     return stem
 
 
@@ -61,8 +55,8 @@ def _rect_to_list(rect: fitz.Rect | None) -> list[float] | None:
 def _detect_row_anchor(
     line: LineEntry,
     l_idx: int,
-    category: str,
-    last_nuc: tuple[int, str, str, fitz.Rect] | None,
+    row_num_count: int,
+    last_anchor: tuple[int, str, str, fitz.Rect] | None,
 ) -> tuple[str, str, fitz.Rect | None, tuple[int, str, str, fitz.Rect] | None]:
     for w in line.words[:3]:
         nuc = canonical_nuclide(w.norm)
@@ -70,13 +64,13 @@ def _detect_row_anchor(
             return nuc, w.norm, w.rect, (l_idx, nuc, w.norm, w.rect)
 
     w0 = line.words[0]
-    if w0.num is not None and "116" in category:
-        return w0.norm, w0.norm, w0.rect, last_nuc
-    if last_nuc is not None and 0 < l_idx - last_nuc[0] <= 3:
-        return last_nuc[1], last_nuc[2], last_nuc[3], last_nuc
     if w0.num is None and len(w0.norm) >= 2:
-        return w0.norm, w0.norm, w0.rect, last_nuc
-    return "", "", None, last_nuc
+        return w0.norm, w0.norm, w0.rect, (l_idx, w0.norm, w0.norm, w0.rect)
+    if w0.num is not None and row_num_count >= 2:
+        return w0.norm, w0.norm, w0.rect, last_anchor
+    if last_anchor is not None and 0 < l_idx - last_anchor[0] <= 3:
+        return last_anchor[1], last_anchor[2], last_anchor[3], last_anchor
+    return "", "", None, last_anchor
 
 
 def build_library_draft(pdf_path: str | Path) -> SourceLibraryDoc:
@@ -91,15 +85,16 @@ def build_library_draft(pdf_path: str | Path) -> SourceLibraryDoc:
     rec_seq = 1
 
     for pg in pages:
-        last_nuc: tuple[int, str, str, fitz.Rect] | None = None
+        last_anchor: tuple[int, str, str, fitz.Rect] | None = None
         for l_idx, line in enumerate(pg.lines):
             if not line.words:
                 continue
 
-            row_anchor, raw_anchor, anchor_rect, last_nuc = _detect_row_anchor(line, l_idx, category, last_nuc)
-            for ws in pg.num_spans:
-                if ws.line_idx != l_idx:
-                    continue
+            row_spans = [ws for ws in pg.num_spans if ws.line_idx == l_idx]
+            row_anchor, raw_anchor, anchor_rect, last_anchor = _detect_row_anchor(
+                line, l_idx, len(row_spans), last_anchor
+            )
+            for ws in row_spans:
                 if anchor_rect is not None and ws.rect == anchor_rect:
                     continue
                 records.append(
@@ -178,7 +173,7 @@ def search_libraries_for_cell(
 
     cell_ctx = f"{cell.row_label} {cell.col_label} {cell.context_note}"
     ctx_cmp = normalize_compact(cell_ctx)
-    anchors = extract_anchors_from_label(cell_ctx)
+    anchors = extract_anchors_from_label(cell.row_label.strip() or cell.col_label.strip())
     anchor_nucs = {nuc for a in anchors if (nuc := canonical_nuclide(a))}
     anchor_cmps = {normalize_compact(a) for a in anchors}
     target_num = cell.numeric_value
