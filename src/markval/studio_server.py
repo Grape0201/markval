@@ -53,11 +53,13 @@ class StudioState:
         lib_dir: str | Path = DEFAULT_LIB_DIR,
         model: str = DEFAULT_MODEL,
         base_url: str = DEFAULT_BASE_URL,
+        api_key: str | None = None,
     ) -> None:
         self.lib_dir = Path(lib_dir).resolve()
         self.lib_dir.mkdir(parents=True, exist_ok=True)
         self.model = model
         self.base_url = base_url
+        self.api_key = api_key
         self.pdf_by_name: dict[str, Path] = {}
         for p in pdf_paths:
             path = Path(p).resolve()
@@ -253,6 +255,7 @@ class StudioState:
                 detected_raw_anchor=det_raw_anchor,
                 model=self.model,
                 base_url=self.base_url,
+                api_key=self.api_key,
             )
         else:
             suggestion = {
@@ -334,8 +337,15 @@ def run_studio_server(
     open_browser: bool = True,
     model: str = DEFAULT_MODEL,
     base_url: str = DEFAULT_BASE_URL,
+    api_key: str | None = None,
 ) -> None:
-    state = StudioState(pdf_paths=pdf_paths, lib_dir=lib_dir, model=model, base_url=base_url)
+    state = StudioState(
+        pdf_paths=pdf_paths,
+        lib_dir=lib_dir,
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+    )
     url = f"http://{host}:{port}"
     print(f"markval studio running at {url}")
     print(f"  Library directory: {state.lib_dir}")

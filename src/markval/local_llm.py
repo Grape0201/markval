@@ -1,4 +1,4 @@
-"""Local LLM matcher supporting Ollama (including MLX models without structured-output grammar) and OpenAI-compatible endpoints."""
+"""LLM matcher supporting OpenAI-compatible chat completions endpoints (with required API key)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ import json
 import os
 import re
 
-import httpx
+from dotenv import load_dotenv
+from openai import OpenAI, OpenAIError
 
 from .models import (
     EvidenceRow,
@@ -18,8 +19,32 @@ from .models import (
 )
 from .text_utils import parse_pdf_number
 
-DEFAULT_MODEL = os.environ.get("MARKVAL_MODEL", "qwen3.8:27b-mlx")
-DEFAULT_BASE_URL = os.environ.get("MARKVAL_OLLAMA_URL", "http://127.0.0.1:11434")
+load_dotenv()
+
+DEFAULT_MODEL = os.environ.get("MARKVAL_MODEL") or os.environ.get("OPENAI_MODEL") or "gpt-4o-mini"
+DEFAULT_BASE_URL = (
+    os.environ.get("MARKVAL_BASE_URL")
+    or os.environ.get("OPENAI_BASE_URL")
+    or "https://api.openai.com/v1"
+)
+
+
+class MissingApiKeyError(ValueError):
+    """Raised when no OpenAI-compatible API key is provided."""
+
+
+def resolve_api_key(api_key: str | None = None) -> str:
+    """Resolve API key from explicit argument or environment variables, raising if missing."""
+    key = (
+        api_key
+        if api_key is not None
+        else (os.environ.get("MARKVAL_API_KEY") or os.environ.get("OPENAI_API_KEY") or "")
+    ).strip()
+    if not key:
+        raise MissingApiKeyError(
+            "API key is required. Set MARKVAL_API_KEY or OPENAI_API_KEY, or pass --api-key."
+        )
+    return key
 
 _UNIT_SCALE_FACTORS = (0.01, 100.0, 0.001, 1000.0, 1e-6, 1e6, 1e-9, 1e9)
 
@@ -98,45 +123,27 @@ def _call_local_llm(
     user_prompt: str,
     model: str = DEFAULT_MODEL,
     base_url: str = DEFAULT_BASE_URL,
+    api_key: str | None = None,
     timeout: float = 180.0,
     system_prompt: str = _SYSTEM_PROMPT,
 ) -> dict:
-    url = base_url.rstrip("/")
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
-    ]
-
-    with httpx.Client(timeout=timeout) as client:
-        # Prefer native Ollama /api/chat so think=False disables reasoning tokens on Qwen3/3.8
-        if not url.endswith("/v1"):
-            resp = client.post(
-                f"{url}/api/chat",
-                json={
-                    "model": model,
-                    "messages": messages,
-                    "think": False,
-                    "stream": False,
-                    "options": {"temperature": 0.0, "num_predict": 2048},
-                },
-            )
-            if resp.status_code == 200:
-                content = resp.json().get("message", {}).get("content", "")
-                return _extract_json_obj(content)
-
-        v1_base = url if url.endswith("/v1") else f"{url}/v1"
-        resp = client.post(
-            f"{v1_base}/chat/completions",
-            json={
-                "model": model,
-                "messages": messages,
-                "temperature": 0.0,
-                "max_tokens": 2048,
-            },
-        )
-        resp.raise_for_status()
-        content = resp.json()["choices"][0]["message"]["content"]
-        return _extract_json_obj(content)
+    resolved_key = resolve_api_key(api_key)
+    client = OpenAI(
+        api_key=resolved_key,
+        base_url=base_url.rstrip("/"),
+        timeout=timeout,
+    )
+    resp = client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.0,
+        max_tokens=2048,
+    )
+    content = resp.choices[0].message.content or ""
+    return _extract_json_obj(content)
 
 
 def _unresolved_row(cell: SheetInputCell, notes: str) -> EvidenceRow:
@@ -249,9 +256,11 @@ def match_cells_with_local_llm(
     cell_candidates: list[tuple[SheetInputCell, list[PdfCandidate]]],
     model: str = DEFAULT_MODEL,
     base_url: str = DEFAULT_BASE_URL,
+    api_key: str | None = None,
     batch_size: int = 8,
 ) -> list[EvidenceRow]:
-    """Match input cells against PDF candidates using local LLM (batched) + deterministic numeric guardrails."""
+    """Match input cells against PDF candidates using LLM (batched) + deterministic numeric guardrails."""
+    resolve_api_key(api_key)
     rows_by_id: dict[str, EvidenceRow] = {}
 
     for start in range(0, len(cell_candidates), batch_size):
@@ -260,9 +269,16 @@ def match_cells_with_local_llm(
         cell_lookup = {cell.item_id: (cell, cands) for cell, cands in batch}
 
         try:
-            res = _call_local_llm(_format_batch_prompt(batch), model=model, base_url=base_url)
+            res = _call_local_llm(
+                _format_batch_prompt(batch),
+                model=model,
+                base_url=base_url,
+                api_key=api_key,
+            )
             decisions = res.get("decisions", []) if isinstance(res, dict) else []
-        except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
+        except MissingApiKeyError:
+            raise
+        except (OpenAIError, ValueError, RuntimeError, OSError) as exc:
             for cell, cands in batch:
                 fb = deterministic_fallback_row(cell, cands)
                 fb.notes = f"[LLMフォールバック: {exc}] {fb.notes}"
@@ -326,8 +342,9 @@ def suggest_curated_record_with_llm(
     detected_section: str = "",
     model: str = DEFAULT_MODEL,
     base_url: str = DEFAULT_BASE_URL,
+    api_key: str | None = None,
 ) -> dict:
-    """Ask local LLM to suggest metadata fields for a user-dragged PDF bbox, with safe fallback."""
+    """Ask LLM to suggest metadata fields for a user-dragged PDF bbox, with safe fallback."""
     prompt = (
         f"文献PDF: {pdf_name} (PDF物理ページ: {pdf_page})\n"
         f"ページ上部の見出し・列ヘッダー:\n{header_lines_text}\n\n"
@@ -353,6 +370,7 @@ def suggest_curated_record_with_llm(
             prompt,
             model=model,
             base_url=base_url,
+            api_key=api_key,
             timeout=25.0,
             system_prompt=_SUGGEST_SYSTEM_PROMPT,
         )
@@ -367,7 +385,7 @@ def suggest_curated_record_with_llm(
             "llm_used": True,
             "llm_error": "",
         }
-    except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
+    except (OpenAIError, ValueError, RuntimeError, OSError) as exc:
         fallback["llm_error"] = str(exc)
         return fallback
 
@@ -377,12 +395,14 @@ def extract_context_with_llm(
     cells: list[SheetInputCell],
     model: str = DEFAULT_MODEL,
     base_url: str = DEFAULT_BASE_URL,
+    api_key: str | None = None,
     batch_size: int = 20,
 ) -> list[SheetInputCell]:
-    """Use local LLM to extract row_label, col_label, unit, and context_note for each target cell."""
+    """Use LLM to extract row_label, col_label, unit, and context_note for each target cell."""
     if not cells or not sheet_dump.strip():
         return cells
 
+    resolve_api_key(api_key)
     updated_by_id = {c.item_id: c for c in cells}
 
     for i in range(0, len(cells), batch_size):
@@ -399,6 +419,7 @@ def extract_context_with_llm(
             prompt,
             model=model,
             base_url=base_url,
+            api_key=api_key,
             system_prompt=_CONTEXT_SYSTEM_PROMPT,
         )
         for item in res.get("contexts", []):

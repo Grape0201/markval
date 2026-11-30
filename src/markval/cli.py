@@ -1,4 +1,4 @@
-"""Command-line interface for markval (works standalone with Ollama OR as deterministic tools for Pi/OpenCode SKILL)."""
+"""Command-line interface for markval (works standalone with OpenAI-compatible API OR as deterministic tools for Pi/OpenCode SKILL)."""
 
 from __future__ import annotations
 
@@ -15,9 +15,11 @@ from .library import DEFAULT_LIB_DIR, load_all_libraries, search_libraries_for_c
 from .local_llm import (
     DEFAULT_BASE_URL,
     DEFAULT_MODEL,
+    MissingApiKeyError,
     deterministic_fallback_row,
     extract_context_with_llm,
     match_cells_with_local_llm,
+    resolve_api_key,
 )
 from .models import (
     ColorGroup,
@@ -60,6 +62,14 @@ JsonOpt = Annotated[bool, typer.Option("--json", help="Output as JSON")]
 LibDirOpt = Annotated[
     str,
     typer.Option("--lib-dir", help="Directory for per-literature JSON files"),
+]
+ApiKeyOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--api-key",
+        envvar=["MARKVAL_API_KEY", "OPENAI_API_KEY"],
+        help="OpenAI-compatible API key (required for LLM calls)",
+    ),
 ]
 
 
@@ -302,14 +312,21 @@ def match(
     pdfs: Annotated[list[str], typer.Argument()],
     out_dir: Annotated[str, typer.Option("-o", "--out-dir")] = "output",
     model: Annotated[str, typer.Option("--model")] = DEFAULT_MODEL,
-    base_url: Annotated[str, typer.Option("--base-url")] = DEFAULT_BASE_URL,
+    base_url: Annotated[str, typer.Option("--base-url", help="OpenAI-compatible API base URL")] = DEFAULT_BASE_URL,
+    api_key: ApiKeyOpt = None,
     top_k: Annotated[int, typer.Option("--top-k")] = 5,
     lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
     color: ColorOpt = None,
     select_color: SelectColorOpt = False,
     all_colors: AllColorsOpt = False,
 ) -> None:
-    """Extract sheet context & match against PDFs via local LLM -> 3_evidence_table.xlsx."""
+    """Extract sheet context & match against PDFs via OpenAI-compatible LLM -> 3_evidence_table.xlsx."""
+    try:
+        resolved_key = resolve_api_key(api_key)
+    except MissingApiKeyError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
     cells = _extract_target_cells(
         xlsx,
         color=color,
@@ -318,11 +335,17 @@ def match(
     )
     if cells:
         sheet_dump = dump_workbook_context(xlsx, cells)
-        cells = extract_context_with_llm(sheet_dump, cells, model=model, base_url=base_url)
+        cells = extract_context_with_llm(
+            sheet_dump,
+            cells,
+            model=model,
+            base_url=base_url,
+            api_key=resolved_key,
+        )
     index = PdfCorpusIndex(list(pdfs))
     libs = _load_relevant_libraries(pdfs, lib_dir)
     pairs = [(cell, _find_combined_candidates(cell, index, libs, top_k)) for cell in cells]
-    rows = match_cells_with_local_llm(pairs, model=model, base_url=base_url)
+    rows = match_cells_with_local_llm(pairs, model=model, base_url=base_url, api_key=resolved_key)
     table_path = write_evidence_table(rows, Path(out_dir) / "3_evidence_table.xlsx")
     print(f"Matched {len(rows)} items with model '{model}' -> {table_path}")
     for r in rows:
@@ -369,7 +392,8 @@ def auto(
     pdfs: Annotated[list[str], typer.Argument()],
     out_dir: Annotated[str, typer.Option("-o", "--out-dir")] = "output",
     model: Annotated[str, typer.Option("--model")] = DEFAULT_MODEL,
-    base_url: Annotated[str, typer.Option("--base-url")] = DEFAULT_BASE_URL,
+    base_url: Annotated[str, typer.Option("--base-url", help="OpenAI-compatible API base URL")] = DEFAULT_BASE_URL,
+    api_key: ApiKeyOpt = None,
     top_k: Annotated[int, typer.Option("--top-k")] = 5,
     lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
     color: ColorOpt = None,
@@ -377,13 +401,14 @@ def auto(
     all_colors: AllColorsOpt = False,
     no_previews: Annotated[bool, typer.Option("--no-previews")] = False,
 ) -> None:
-    """Run local LLM context+match + PDF highlighter rendering end-to-end."""
+    """Run OpenAI-compatible LLM context+match + PDF highlighter rendering end-to-end."""
     match(
         xlsx=xlsx,
         pdfs=pdfs,
         out_dir=out_dir,
         model=model,
         base_url=base_url,
+        api_key=api_key,
         top_k=top_k,
         lib_dir=lib_dir,
         color=color,
@@ -403,8 +428,9 @@ def auto(
 def studio(
     pdfs: Annotated[list[str] | None, typer.Argument(help="Reference PDFs (defaults to *.pdf in current directory)")] = None,
     lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
-    model: Annotated[str, typer.Option("--model", help="Local LLM model for BBox field suggestions")] = DEFAULT_MODEL,
-    base_url: Annotated[str, typer.Option("--base-url", help="Ollama / OpenAI-compatible base URL")] = DEFAULT_BASE_URL,
+    model: Annotated[str, typer.Option("--model", help="LLM model for BBox field suggestions")] = DEFAULT_MODEL,
+    base_url: Annotated[str, typer.Option("--base-url", help="OpenAI-compatible API base URL")] = DEFAULT_BASE_URL,
+    api_key: ApiKeyOpt = None,
     port: Annotated[int, typer.Option("--port")] = 8765,
     no_open: Annotated[bool, typer.Option("--no-open", help="Do not open browser automatically")] = False,
 ) -> None:
@@ -426,6 +452,7 @@ def studio(
         open_browser=not no_open,
         model=model,
         base_url=base_url,
+        api_key=api_key,
     )
 
 

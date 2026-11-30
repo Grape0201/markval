@@ -10,9 +10,11 @@ requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.165.0",
     "httpx>=0.29.0",
+    "openai>=3.60.0",
     "openpyxl>=3.1.5",
     "pydantic>=2.14.4",
     "pymupdf>=2.2",
+    "python-dotenv>=1.2.4",
     "typer>=0.29.3",
     "uvicorn>=0.55.0",
 ]

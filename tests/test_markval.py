@@ -386,6 +386,7 @@ def test_color_grouping_selector_and_llm_context(tmp_path: Path, monkeypatch: py
             ]
         }
 
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setattr(llm_mod, "_call_local_llm", fake_llm)
     enriched = llm_mod.extract_context_with_llm(dump, selected)
     assert len(enriched) == 1
@@ -393,3 +394,96 @@ def test_color_grouping_selector_and_llm_context(tmp_path: Path, monkeypatch: py
     assert enriched[0].col_label == "半減期"
     assert enriched[0].unit == "y"
     assert enriched[0].context_note == "ICRP Pub.107"
+
+
+def test_openai_api_key_required_and_client_called(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from typer.testing import CliRunner
+
+    from markval.cli import app
+
+    monkeypatch.delenv("MARKVAL_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    with pytest.raises(llm_mod.MissingApiKeyError):
+        llm_mod.resolve_api_key()
+
+    cell = SheetInputCell(
+        item_id="#1",
+        sheet_name="S1",
+        cell_ref="B2",
+        row_label="Co-60",
+        col_label="半減期",
+        raw_value=5.2713,
+        numeric_value=5.2713,
+        unit="y",
+    )
+    with pytest.raises(llm_mod.MissingApiKeyError):
+        llm_mod.match_cells_with_local_llm([(cell, [])])
+
+    xlsx_path = tmp_path / "dummy.xlsx"
+    openpyxl.Workbook().save(xlsx_path)
+    pdf_path = tmp_path / "dummy.pdf"
+    doc = fitz.open()
+    doc.new_page()
+    doc.save(pdf_path)
+    doc.close()
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["match", str(xlsx_path), str(pdf_path)])
+    assert res.exit_code == 1
+    assert "API key is required" in res.output
+
+    captured: dict[str, object] = {}
+
+    class _FakeMessage:
+        content = '{"ok": true}'
+
+    class _FakeChoice:
+        message = _FakeMessage()
+
+    class _FakeResponse:
+        def __init__(self) -> None:
+            self.choices = [_FakeChoice()]
+
+    class _FakeCompletions:
+        def create(self, **kwargs: object) -> _FakeResponse:
+            captured["create_kwargs"] = kwargs
+            return _FakeResponse()
+
+    class _FakeChat:
+        completions = _FakeCompletions()
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs: object) -> None:
+            captured["init_kwargs"] = kwargs
+            self.chat = _FakeChat()
+
+    monkeypatch.setattr(llm_mod, "OpenAI", _FakeOpenAI)
+    out = llm_mod._call_local_llm(
+        "hello",
+        model="gpt-4o-mini",
+        base_url="https://example.invalid/v1/",
+        api_key="sk-test-123",
+    )
+    assert out == {"ok": True}
+    assert captured["init_kwargs"] == {
+        "api_key": "sk-test-123",
+        "base_url": "https://example.invalid/v1",
+        "timeout": 180.0,
+    }
+    create_kwargs = captured["create_kwargs"]
+    assert isinstance(create_kwargs, dict)
+    assert create_kwargs["model"] == "gpt-4o-mini"
+    assert create_kwargs["temperature"] == 0.0
+
+
+def test_dotenv_loads_api_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dotenv import load_dotenv
+
+    monkeypatch.delenv("MARKVAL_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text("OPENAI_API_KEY=sk-from-dotenv\n", encoding="utf-8")
+
+    load_dotenv(dotenv_path=env_file, override=False)
+    assert llm_mod.resolve_api_key() == "sk-from-dotenv"
