@@ -375,15 +375,10 @@ def test_color_grouping_selector_and_llm_context(tmp_path: Path, monkeypatch: py
     def fake_llm(prompt: str, **kwargs: object) -> dict:
         assert "[#1]" in prompt
         return {
-            "contexts": [
-                {
-                    "item_id": "#1",
-                    "row_label": "Co-60",
-                    "col_label": "半減期",
-                    "unit": "y",
-                    "context_note": "ICRP Pub.107",
-                }
-            ]
+            "row_label": "Co-60",
+            "col_label": "半減期",
+            "unit": "y",
+            "context_note": "ICRP Pub.107",
         }
 
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
@@ -487,3 +482,82 @@ def test_dotenv_loads_api_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
 
     load_dotenv(dotenv_path=env_file, override=False)
     assert llm_mod.resolve_api_key() == "sk-from-dotenv"
+
+
+def test_llm_extract_and_match_one_cell_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    from markval.models import PdfCandidate
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    cells = [
+        SheetInputCell(item_id="#1", sheet_name="S1", cell_ref="B2", raw_value=5.2713, numeric_value=5.2713),
+        SheetInputCell(item_id="#2", sheet_name="S1", cell_ref="B3", raw_value=30.1671, numeric_value=30.1671),
+    ]
+
+    ctx_prompts: list[str] = []
+
+    def fake_ctx_llm(prompt: str, **kwargs: object) -> dict:
+        ctx_prompts.append(prompt)
+        if "#1" in prompt:
+            return {"row_label": "Co-60", "col_label": "半減期", "unit": "y", "context_note": ""}
+        return {"row_label": "Cs-137", "col_label": "半減期", "unit": "y", "context_note": ""}
+
+    monkeypatch.setattr(llm_mod, "_call_local_llm", fake_ctx_llm)
+    enriched = llm_mod.extract_context_with_llm("dummy sheet dump", cells)
+    assert len(ctx_prompts) == 2
+    assert "#1" in ctx_prompts[0] and "#2" not in ctx_prompts[0]
+    assert "#2" in ctx_prompts[1] and "#1" not in ctx_prompts[1]
+    assert [c.row_label for c in enriched] == ["Co-60", "Cs-137"]
+
+    cands_1 = [
+        PdfCandidate(
+            cand_id="C1",
+            pdf_name="p107.pdf",
+            pdf_path="p107.pdf",
+            pdf_page=1,
+            anchor_text="Co-60",
+            matched_token="5.2713",
+            line_snippet="Co-60 5.2713 y",
+            match_kind="anchor+exact_num",
+        )
+    ]
+    cands_2 = [
+        PdfCandidate(
+            cand_id="C1",
+            pdf_name="p107.pdf",
+            pdf_path="p107.pdf",
+            pdf_page=2,
+            anchor_text="Cs-137",
+            matched_token="30.1671",
+            line_snippet="Cs-137 30.1671 y",
+            match_kind="anchor+exact_num",
+        )
+    ]
+
+    match_prompts: list[str] = []
+
+    def fake_match_llm(prompt: str, **kwargs: object) -> dict:
+        match_prompts.append(prompt)
+        if "[#1]" in prompt:
+            return {
+                "cand_id": "C1",
+                "anchor_text": "Co-60",
+                "source_value_text": "5.2713",
+                "status": "OK",
+                "notes": "一致",
+            }
+        return {
+            "cand_id": "C1",
+            "anchor_text": "Cs-137",
+            "source_value_text": "30.1671",
+            "status": "OK",
+            "notes": "一致",
+        }
+
+    monkeypatch.setattr(llm_mod, "_call_local_llm", fake_match_llm)
+    rows = llm_mod.match_cells_with_local_llm([(enriched[0], cands_1), (enriched[1], cands_2)])
+    assert len(match_prompts) == 2
+    assert "[#1]" in match_prompts[0] and "[#2]" not in match_prompts[0]
+    assert "[#2]" in match_prompts[1] and "[#1]" not in match_prompts[1]
+    assert [r.status for r in rows] == ["OK", "OK"]
+    assert [r.anchor_text for r in rows] == ["Co-60", "Cs-137"]

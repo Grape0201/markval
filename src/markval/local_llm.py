@@ -49,7 +49,7 @@ def resolve_api_key(api_key: str | None = None) -> str:
 _UNIT_SCALE_FACTORS = (0.01, 100.0, 0.001, 1000.0, 1e-6, 1e6, 1e-9, 1e9)
 
 _SYSTEM_PROMPT = """あなたは技術計算書の入力根拠（エビデンス）照合を行う品質保証エンジニアです。
-表計算シートの各「入力セル」に対して、検索された「出典PDF候補リスト」の中から最も適切な根拠箇所を1つ選び、JSON配列のみを出力してください。
+表計算シートの1つの「入力セル」に対して、検索された「出典PDF候補リスト」の中から最も適切な根拠箇所を1つ選び、JSONオブジェクト1つのみを出力してください。
 
 判定ルール:
 - "OK": 項目（核種・エネルギー・物理量・単位）が意味的に一致し、かつ数値も一致（指数表記 9.4399E-01 == 0.94399 や告示のべき乗表記 1×105 == 1.0E+05 == 100000 等の表現差は "OK"）。
@@ -57,17 +57,14 @@ _SYSTEM_PROMPT = """あなたは技術計算書の入力根拠（エビデンス
 - "NG": 該当する核種・エネルギー・項目の行が出典候補にあるが、シート入力値が転記ミス等で食い違っている場合。このとき source_value_text には出典側の正しい記載値を入れること。
 - "UNRESOLVED": 候補の中に対応する根拠が見当たらない場合（cand_id は null）。
 
-出力形式（説明文やマークダウンの前置き無しで JSON オブジェクトのみ出力）:
-{"decisions": [
-  {
-    "item_id": "#1",
-    "cand_id": "C1",
-    "anchor_text": "Cs-137",
-    "source_value_text": "30.1671",
-    "status": "OK",
-    "notes": "表A.1 Cs-137の半減期(30.1671 y)と完全一致"
-  }
-]}
+出力形式（説明文やマークダウンの前置き無しで JSON オブジェクト1つのみ出力）:
+{
+  "cand_id": "C1",
+  "anchor_text": "Cs-137",
+  "source_value_text": "30.1671",
+  "status": "OK",
+  "notes": "表A.1 Cs-137の半減期(30.1671 y)と完全一致"
+}
 注意:
 - 複数の出典PDFが混在する場合、列見出し・単位・備考（例: ICRP Pub.107, ICRP Pub.116, 数量告示 別表第一 等）に整合する出典候補を選んでください。
 - source_value_text には、出典PDFの候補スニペット内に実際に現れる数値トークン（例: "30.1671", "9.4399E-01", "1×105", "3.17"）をそのまま記載してください（単位文字は含めず数値トークン単体を推奨）。
@@ -90,21 +87,17 @@ _SUGGEST_SYSTEM_PROMPT = """あなたは技術基準・法令PDFから出典デ�
 
 _CONTEXT_SYSTEM_PROMPT = """あなたは技術計算書（Excelシート）の構造を読み解くエンジニアです。
 与えられたシート全体のダンプには、チェック対象の定数セルが [#1], [#2], ... のようにマークされています。
-各対象セルについて、上下左右のセル、表の見出し、セクションタイトル、数式での使われ方、隣接する単位や出典・備考欄を読み取り、以下の JSON オブジェクトのみを出力してください。
+指定された1つの対象セルについて、上下左右のセル、表の見出し、セクションタイトル、数式での使われ方、隣接する単位や出典・備考欄を読み取り、以下の JSON オブジェクト1つのみを出力してください。
 
-出力形式（説明文やマークダウン無しで JSON オブジェクトのみ）:
-{"contexts": [
-  {
-    "item_id": "#1",
-    "row_label": "対象を表す行・項目のラベル（例: Cs-137, Co-60 | 1.33 MeV）",
-    "col_label": "物理量・パラメータ名・列見出し（例: 半減期, 分岐比, 換算係数 (AP)）",
-    "unit": "単位（例: y, d, Bq, Bq/g, pSv·cm²。無次元や不明なら空文字）",
-    "context_note": "出典ヒント・備考・区分（例: ICRP Pub.107, 数量告示 別表第一 等。無ければ空文字）"
-  }
-]}
+出力形式（説明文やマークダウン無しで JSON オブジェクト1つのみ）:
+{
+  "row_label": "対象を表す行・項目のラベル（例: Cs-137, Co-60 | 1.33 MeV）",
+  "col_label": "物理量・パラメータ名・列見出し（例: 半減期, 分岐比, 換算係数 (AP)）",
+  "unit": "単位（例: y, d, Bq, Bq/g, pSv·cm²。無次元や不明なら空文字）",
+  "context_note": "出典ヒント・備考・区分（例: ICRP Pub.107, 数量告示 別表第一 等。無ければ空文字）"
+}
 注意:
-- 結合セルや空白で省略された親見出し・核種名・エネルギー値なども、シート全体の流れから補完して row_label / col_label に含めてください。
-- 指定されたすべての item_id を漏れなく返してください。"""
+- 結合セルや空白で省略された親見出し・核種名・エネルギー値なども、シート全体の流れから補完して row_label / col_label に含めてください。"""
 
 
 def _extract_json_obj(raw: str) -> dict:
@@ -159,21 +152,18 @@ def _unresolved_row(cell: SheetInputCell, notes: str) -> EvidenceRow:
     )
 
 
-def _format_batch_prompt(batch: list[tuple[SheetInputCell, list[PdfCandidate]]]) -> str:
-    blocks: list[str] = []
-    for cell, cands in batch:
-        lines = [
-            f'[{cell.item_id}] シート={cell.sheet_name}!{cell.cell_ref} | 行見出し="{cell.row_label}" | 列見出し="{cell.col_label}" | 入力値={cell.raw_value} | 単位="{cell.unit}" | 備考="{cell.context_note}"'
-        ]
-        if not cands:
-            lines.append("  (候補なし)")
-        for c in cands:
-            doc_p = f"記載p.{c.doc_page}" if c.doc_page else ""
-            lines.append(
-                f'  - {c.cand_id}: {c.pdf_name} PDF_p.{c.pdf_page} ({doc_p} {c.section_hint}) [{c.match_kind}] anchor="{c.anchor_text}" token="{c.matched_token}" | 行抜粋: {c.line_snippet}'
-            )
-        blocks.append("\n".join(lines))
-    return "以下の入力セル群について出典候補を照合し、JSONを返してください。\n\n" + "\n\n".join(blocks)
+def _format_cell_prompt(cell: SheetInputCell, cands: list[PdfCandidate]) -> str:
+    lines = [
+        f'[{cell.item_id}] シート={cell.sheet_name}!{cell.cell_ref} | 行見出し="{cell.row_label}" | 列見出し="{cell.col_label}" | 入力値={cell.raw_value} | 単位="{cell.unit}" | 備考="{cell.context_note}"'
+    ]
+    if not cands:
+        lines.append("  (候補なし)")
+    for c in cands:
+        doc_p = f"記載p.{c.doc_page}" if c.doc_page else ""
+        lines.append(
+            f'  - {c.cand_id}: {c.pdf_name} PDF_p.{c.pdf_page} ({doc_p} {c.section_hint}) [{c.match_kind}] anchor="{c.anchor_text}" token="{c.matched_token}" | 行抜粋: {c.line_snippet}'
+        )
+    return "以下の入力セルについて出典候補を照合し、JSONオブジェクトのみを返してください。\n\n" + "\n".join(lines)
 
 
 def deterministic_fallback_row(cell: SheetInputCell, cands: list[PdfCandidate]) -> EvidenceRow:
@@ -257,54 +247,53 @@ def match_cells_with_local_llm(
     model: str = DEFAULT_MODEL,
     base_url: str = DEFAULT_BASE_URL,
     api_key: str | None = None,
-    batch_size: int = 8,
 ) -> list[EvidenceRow]:
-    """Match input cells against PDF candidates using LLM (batched) + deterministic numeric guardrails."""
+    """Match input cells against PDF candidates one cell at a time + deterministic numeric guardrails."""
     resolve_api_key(api_key)
-    rows_by_id: dict[str, EvidenceRow] = {}
+    rows: list[EvidenceRow] = []
 
-    for start in range(0, len(cell_candidates), batch_size):
-        batch = cell_candidates[start : start + batch_size]
-        cand_lookup = {cell.item_id: {c.cand_id: c for c in cands} for cell, cands in batch}
-        cell_lookup = {cell.item_id: (cell, cands) for cell, cands in batch}
+    for cell, cands in cell_candidates:
+        cand_lookup = {c.cand_id: c for c in cands}
 
         try:
             res = _call_local_llm(
-                _format_batch_prompt(batch),
+                _format_cell_prompt(cell, cands),
                 model=model,
                 base_url=base_url,
                 api_key=api_key,
             )
-            decisions = res.get("decisions", []) if isinstance(res, dict) else []
+            if isinstance(res, dict) and isinstance(res.get("decisions"), list) and res["decisions"]:
+                dec = res["decisions"][0]
+            else:
+                dec = res if isinstance(res, dict) else {}
         except MissingApiKeyError:
             raise
         except (OpenAIError, ValueError, RuntimeError, OSError) as exc:
-            for cell, cands in batch:
-                fb = deterministic_fallback_row(cell, cands)
-                fb.notes = f"[LLMフォールバック: {exc}] {fb.notes}"
-                rows_by_id[cell.item_id] = fb
+            fb = deterministic_fallback_row(cell, cands)
+            fb.notes = f"[LLMフォールバック: {exc}] {fb.notes}"
+            rows.append(fb)
             continue
 
-        for dec in decisions:
-            iid = str(dec.get("item_id") or "").strip()
-            if iid not in cell_lookup:
-                continue
-            cell, cands = cell_lookup[iid]
-            cid = str(dec.get("cand_id") or "").strip()
-            chosen = cand_lookup[iid].get(cid)
-            if chosen is None and cands and str(dec.get("status", "")).upper() != "UNRESOLVED":
-                chosen = cands[0]
+        if not isinstance(dec, dict) or not dec:
+            rows.append(deterministic_fallback_row(cell, cands))
+            continue
 
-            if chosen is None:
-                rows_by_id[iid] = _unresolved_row(cell, str(dec.get("notes") or "該当根拠なし"))
-                continue
+        cid = str(dec.get("cand_id") or "").strip()
+        chosen = cand_lookup.get(cid)
+        if chosen is None and cands and str(dec.get("status", "")).upper() != "UNRESOLVED":
+            chosen = cands[0]
 
-            src_val_txt = str(dec.get("source_value_text") or chosen.matched_token).strip()
-            anchor_txt = str(dec.get("anchor_text") or chosen.anchor_text).strip()
-            verified_status = _verify_numeric_status(cell, src_val_txt, str(dec.get("status") or "UNRESOLVED"))
+        if chosen is None:
+            rows.append(_unresolved_row(cell, str(dec.get("notes") or "該当根拠なし")))
+            continue
 
-            rows_by_id[iid] = EvidenceRow(
-                item_id=iid,
+        src_val_txt = str(dec.get("source_value_text") or chosen.matched_token).strip()
+        anchor_txt = str(dec.get("anchor_text") or chosen.anchor_text).strip()
+        verified_status = _verify_numeric_status(cell, src_val_txt, str(dec.get("status") or "UNRESOLVED"))
+
+        rows.append(
+            EvidenceRow(
+                item_id=cell.item_id,
                 sheet_name=cell.sheet_name,
                 cell_ref=cell.cell_ref,
                 item_label=cell.combined_label,
@@ -318,12 +307,9 @@ def match_cells_with_local_llm(
                 status=verified_status,
                 notes=str(dec.get("notes") or "").strip(),
             )
+        )
 
-        for cell, cands in batch:
-            if cell.item_id not in rows_by_id:
-                rows_by_id[cell.item_id] = deterministic_fallback_row(cell, cands)
-
-    return [rows_by_id[cell.item_id] for cell, _ in cell_candidates]
+    return rows
 
 
 def suggest_curated_record_with_llm(
@@ -396,24 +382,20 @@ def extract_context_with_llm(
     model: str = DEFAULT_MODEL,
     base_url: str = DEFAULT_BASE_URL,
     api_key: str | None = None,
-    batch_size: int = 20,
 ) -> list[SheetInputCell]:
-    """Use LLM to extract row_label, col_label, unit, and context_note for each target cell."""
+    """Use LLM to extract row_label, col_label, unit, and context_note one cell at a time."""
     if not cells or not sheet_dump.strip():
         return cells
 
     resolve_api_key(api_key)
-    updated_by_id = {c.item_id: c for c in cells}
+    updated_cells: list[SheetInputCell] = []
 
-    for i in range(0, len(cells), batch_size):
-        batch = cells[i : i + batch_size]
-        target_lines = "\n".join(
-            f"- {c.item_id}: {c.sheet_name}!{c.cell_ref} = {c.raw_value}" for c in batch
-        )
+    for cell in cells:
         prompt = (
             f"### Excelシート全体\n{sheet_dump}\n\n"
-            f"### コンテキストを抽出すべき対象セル\n{target_lines}\n\n"
-            "上記の各対象セルについて、JSONのみを返してください。"
+            f"### コンテキストを抽出すべき対象セル\n"
+            f"- {cell.item_id}: {cell.sheet_name}!{cell.cell_ref} = {cell.raw_value}\n\n"
+            "上記の対象セルについて、JSONオブジェクトのみを返してください。"
         )
         res = _call_local_llm(
             prompt,
@@ -422,18 +404,20 @@ def extract_context_with_llm(
             api_key=api_key,
             system_prompt=_CONTEXT_SYSTEM_PROMPT,
         )
-        for item in res.get("contexts", []):
-            iid = str(item.get("item_id") or "").strip()
-            if iid not in updated_by_id:
-                continue
-            orig = updated_by_id[iid]
-            updated_by_id[iid] = orig.model_copy(
+        if isinstance(res, dict) and isinstance(res.get("contexts"), list) and res["contexts"]:
+            item = res["contexts"][0]
+        else:
+            item = res if isinstance(res, dict) else {}
+
+        updated_cells.append(
+            cell.model_copy(
                 update={
-                    "row_label": str(item.get("row_label") or orig.row_label).strip(),
-                    "col_label": str(item.get("col_label") or orig.col_label).strip(),
-                    "unit": str(item.get("unit") or orig.unit).strip(),
-                    "context_note": str(item.get("context_note") or orig.context_note).strip(),
+                    "row_label": str(item.get("row_label") or cell.row_label).strip(),
+                    "col_label": str(item.get("col_label") or cell.col_label).strip(),
+                    "unit": str(item.get("unit") or cell.unit).strip(),
+                    "context_note": str(item.get("context_note") or cell.context_note).strip(),
                 }
             )
+        )
 
-    return [updated_by_id[c.item_id] for c in cells]
+    return updated_cells
