@@ -9,6 +9,7 @@ from pathlib import Path
 import pymupdf as fitz
 
 from .models import PdfCandidate, SheetInputCell, dedupe_candidates
+from .progress import progress_task
 from .text_utils import (
     BASE_NUMERIC_SCALES,
     COMMON_UNANCHORED_NUMBERS,
@@ -168,7 +169,7 @@ class PdfCorpusIndex:
         carry_section = ""
         meta_parts: list[str] = [path.stem]
 
-        with fitz.open(path) as doc:
+        with fitz.open(path) as doc, progress_task(f"Indexing {path.name}", total=len(doc)) as task:
             for p_idx in range(len(doc)):
                 page = doc[p_idx]
                 lines = extract_page_lines(page)
@@ -196,6 +197,7 @@ class PdfCorpusIndex:
                         num_spans=num_spans,
                     )
                 )
+                task.advance(1)
         return indexed, " ".join(meta_parts)
 
     @staticmethod

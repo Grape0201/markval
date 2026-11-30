@@ -17,6 +17,7 @@ from .models import (
     format_doc_location,
     parse_match_status,
 )
+from .progress import progress_task
 from .text_utils import parse_pdf_number
 
 load_dotenv()
@@ -252,62 +253,68 @@ def match_cells_with_local_llm(
     resolve_api_key(api_key)
     rows: list[EvidenceRow] = []
 
-    for cell, cands in cell_candidates:
-        cand_lookup = {c.cand_id: c for c in cands}
+    with progress_task(f"Matching cells ({model})", total=len(cell_candidates)) as task:
+        for cell, cands in cell_candidates:
+            task.update(description=f"Matching {cell.item_id} ({cell.sheet_name}!{cell.cell_ref})")
+            cand_lookup = {c.cand_id: c for c in cands}
 
-        try:
-            res = _call_local_llm(
-                _format_cell_prompt(cell, cands),
-                model=model,
-                base_url=base_url,
-                api_key=api_key,
+            try:
+                res = _call_local_llm(
+                    _format_cell_prompt(cell, cands),
+                    model=model,
+                    base_url=base_url,
+                    api_key=api_key,
+                )
+                if isinstance(res, dict) and isinstance(res.get("decisions"), list) and res["decisions"]:
+                    dec = res["decisions"][0]
+                else:
+                    dec = res if isinstance(res, dict) else {}
+            except MissingApiKeyError:
+                raise
+            except (OpenAIError, ValueError, RuntimeError, OSError) as exc:
+                fb = deterministic_fallback_row(cell, cands)
+                fb.notes = f"[LLMフォールバック: {exc}] {fb.notes}"
+                rows.append(fb)
+                task.advance(1)
+                continue
+
+            if not isinstance(dec, dict) or not dec:
+                rows.append(deterministic_fallback_row(cell, cands))
+                task.advance(1)
+                continue
+
+            cid = str(dec.get("cand_id") or "").strip()
+            chosen = cand_lookup.get(cid)
+            if chosen is None and cands and str(dec.get("status", "")).upper() != "UNRESOLVED":
+                chosen = cands[0]
+
+            if chosen is None:
+                rows.append(_unresolved_row(cell, str(dec.get("notes") or "該当根拠なし")))
+                task.advance(1)
+                continue
+
+            src_val_txt = str(dec.get("source_value_text") or chosen.matched_token).strip()
+            anchor_txt = str(dec.get("anchor_text") or chosen.anchor_text).strip()
+            verified_status = _verify_numeric_status(cell, src_val_txt, str(dec.get("status") or "UNRESOLVED"))
+
+            rows.append(
+                EvidenceRow(
+                    item_id=cell.item_id,
+                    sheet_name=cell.sheet_name,
+                    cell_ref=cell.cell_ref,
+                    item_label=cell.combined_label,
+                    sheet_value=cell.raw_value,
+                    unit=cell.unit,
+                    source_pdf=chosen.pdf_name,
+                    pdf_page=chosen.pdf_page,
+                    doc_page=format_doc_location(chosen.doc_page, chosen.section_hint),
+                    anchor_text=anchor_txt,
+                    source_value_text=src_val_txt,
+                    status=verified_status,
+                    notes=str(dec.get("notes") or "").strip(),
+                )
             )
-            if isinstance(res, dict) and isinstance(res.get("decisions"), list) and res["decisions"]:
-                dec = res["decisions"][0]
-            else:
-                dec = res if isinstance(res, dict) else {}
-        except MissingApiKeyError:
-            raise
-        except (OpenAIError, ValueError, RuntimeError, OSError) as exc:
-            fb = deterministic_fallback_row(cell, cands)
-            fb.notes = f"[LLMフォールバック: {exc}] {fb.notes}"
-            rows.append(fb)
-            continue
-
-        if not isinstance(dec, dict) or not dec:
-            rows.append(deterministic_fallback_row(cell, cands))
-            continue
-
-        cid = str(dec.get("cand_id") or "").strip()
-        chosen = cand_lookup.get(cid)
-        if chosen is None and cands and str(dec.get("status", "")).upper() != "UNRESOLVED":
-            chosen = cands[0]
-
-        if chosen is None:
-            rows.append(_unresolved_row(cell, str(dec.get("notes") or "該当根拠なし")))
-            continue
-
-        src_val_txt = str(dec.get("source_value_text") or chosen.matched_token).strip()
-        anchor_txt = str(dec.get("anchor_text") or chosen.anchor_text).strip()
-        verified_status = _verify_numeric_status(cell, src_val_txt, str(dec.get("status") or "UNRESOLVED"))
-
-        rows.append(
-            EvidenceRow(
-                item_id=cell.item_id,
-                sheet_name=cell.sheet_name,
-                cell_ref=cell.cell_ref,
-                item_label=cell.combined_label,
-                sheet_value=cell.raw_value,
-                unit=cell.unit,
-                source_pdf=chosen.pdf_name,
-                pdf_page=chosen.pdf_page,
-                doc_page=format_doc_location(chosen.doc_page, chosen.section_hint),
-                anchor_text=anchor_txt,
-                source_value_text=src_val_txt,
-                status=verified_status,
-                notes=str(dec.get("notes") or "").strip(),
-            )
-        )
+            task.advance(1)
 
     return rows
 
@@ -390,34 +397,37 @@ def extract_context_with_llm(
     resolve_api_key(api_key)
     updated_cells: list[SheetInputCell] = []
 
-    for cell in cells:
-        prompt = (
-            f"### Excelシート全体\n{sheet_dump}\n\n"
-            f"### コンテキストを抽出すべき対象セル\n"
-            f"- {cell.item_id}: {cell.sheet_name}!{cell.cell_ref} = {cell.raw_value}\n\n"
-            "上記の対象セルについて、JSONオブジェクトのみを返してください。"
-        )
-        res = _call_local_llm(
-            prompt,
-            model=model,
-            base_url=base_url,
-            api_key=api_key,
-            system_prompt=_CONTEXT_SYSTEM_PROMPT,
-        )
-        if isinstance(res, dict) and isinstance(res.get("contexts"), list) and res["contexts"]:
-            item = res["contexts"][0]
-        else:
-            item = res if isinstance(res, dict) else {}
-
-        updated_cells.append(
-            cell.model_copy(
-                update={
-                    "row_label": str(item.get("row_label") or cell.row_label).strip(),
-                    "col_label": str(item.get("col_label") or cell.col_label).strip(),
-                    "unit": str(item.get("unit") or cell.unit).strip(),
-                    "context_note": str(item.get("context_note") or cell.context_note).strip(),
-                }
+    with progress_task(f"Extracting context ({model})", total=len(cells)) as task:
+        for cell in cells:
+            task.update(description=f"Extracting context {cell.item_id} ({cell.sheet_name}!{cell.cell_ref})")
+            prompt = (
+                f"### Excelシート全体\n{sheet_dump}\n\n"
+                f"### コンテキストを抽出すべき対象セル\n"
+                f"- {cell.item_id}: {cell.sheet_name}!{cell.cell_ref} = {cell.raw_value}\n\n"
+                "上記の対象セルについて、JSONオブジェクトのみを返してください。"
             )
-        )
+            res = _call_local_llm(
+                prompt,
+                model=model,
+                base_url=base_url,
+                api_key=api_key,
+                system_prompt=_CONTEXT_SYSTEM_PROMPT,
+            )
+            if isinstance(res, dict) and isinstance(res.get("contexts"), list) and res["contexts"]:
+                item = res["contexts"][0]
+            else:
+                item = res if isinstance(res, dict) else {}
+
+            updated_cells.append(
+                cell.model_copy(
+                    update={
+                        "row_label": str(item.get("row_label") or cell.row_label).strip(),
+                        "col_label": str(item.get("col_label") or cell.col_label).strip(),
+                        "unit": str(item.get("unit") or cell.unit).strip(),
+                        "context_note": str(item.get("context_note") or cell.context_note).strip(),
+                    }
+                )
+            )
+            task.advance(1)
 
     return updated_cells

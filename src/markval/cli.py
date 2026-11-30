@@ -11,7 +11,15 @@ import typer
 
 from .excel_table import read_evidence_table, write_evidence_table
 from .highlighter import render_all_deliverables
-from .library import DEFAULT_LIB_DIR, load_all_libraries, search_libraries_for_cell
+from .library import (
+    DEFAULT_LIB_DIR,
+    build_library_draft,
+    filter_library_doc,
+    load_all_libraries,
+    load_library_doc,
+    save_library_doc,
+    search_libraries_for_cell,
+)
 from .local_llm import (
     DEFAULT_BASE_URL,
     DEFAULT_MODEL,
@@ -30,12 +38,14 @@ from .models import (
     dedupe_candidates,
 )
 from .pdf_search import PdfCorpusIndex
+from .progress import configure_logging, log_step, progress_task
 from .sheet_inspector import (
     dump_workbook_context,
     group_dataonly_cells_by_color,
     inspect_workbook,
 )
 from .studio_server import run_studio_server
+from .systemone import DEFAULT_SYSTEMONE_BASE_URL, DEFAULT_SYSTEMONE_MODEL
 
 app = typer.Typer(
     name="markval",
@@ -206,6 +216,7 @@ def candidates(
     json_out: JsonOpt = False,
 ) -> None:
     """List sheet input cells with top PDF source candidates."""
+    log_step(f"Extracting target cells from {xlsx}...")
     cells = _extract_target_cells(
         xlsx,
         color=color,
@@ -213,25 +224,29 @@ def candidates(
         all_colors=all_colors,
         json_out=json_out,
     )
+    log_step(f"Indexing {len(pdfs)} PDF(s)...")
     index = PdfCorpusIndex(list(pdfs))
     libs = _load_relevant_libraries(pdfs, lib_dir)
+    log_step(f"Searching candidates for {len(cells)} cell(s)...")
     payload = []
-    for cell in cells:
-        cands = _find_combined_candidates(cell, index, libs, max(top_k, 1))
-        if json_out:
-            payload.append({"cell": cell.model_dump(), "candidates": [c.model_dump() for c in cands]})
-        else:
-            print(
-                f"{cell.item_id} | {cell.sheet_name}!{cell.cell_ref} | {cell.combined_label} | val={cell.raw_value} {cell.unit}"
-                + (f" | note={cell.context_note}" if cell.context_note else "")
-            )
-            if not cands:
-                print("    (no candidates)")
-            for c in cands:
+    with progress_task("Searching candidates", total=len(cells)) as task:
+        for cell in cells:
+            cands = _find_combined_candidates(cell, index, libs, max(top_k, 1))
+            if json_out:
+                payload.append({"cell": cell.model_dump(), "candidates": [c.model_dump() for c in cands]})
+            else:
                 print(
-                    f"    {c.cand_id}: {c.pdf_name} pdf_p={c.pdf_page} doc_p={c.doc_page} [{c.match_kind}] "
-                    f"anchor={c.anchor_text!r} token={c.matched_token!r} :: {c.line_snippet}"
+                    f"{cell.item_id} | {cell.sheet_name}!{cell.cell_ref} | {cell.combined_label} | val={cell.raw_value} {cell.unit}"
+                    + (f" | note={cell.context_note}" if cell.context_note else "")
                 )
+                if not cands:
+                    print("    (no candidates)")
+                for c in cands:
+                    print(
+                        f"    {c.cand_id}: {c.pdf_name} pdf_p={c.pdf_page} doc_p={c.doc_page} [{c.match_kind}] "
+                        f"anchor={c.anchor_text!r} token={c.matched_token!r} :: {c.line_snippet}"
+                    )
+            task.advance(1)
     if json_out:
         _print_json(payload)
 
@@ -245,7 +260,9 @@ def search(
     json_out: JsonOpt = False,
 ) -> None:
     """Search source PDFs by nuclide/keyword and/or numeric value."""
+    log_step(f"Indexing {len(pdfs)} PDF(s)...")
     index = PdfCorpusIndex(list(pdfs))
+    log_step("Searching indexed pages...")
     cands = index.search_query(query=query, value=value, max_results=top_k)
     if json_out:
         _print_json([c.model_dump() for c in cands])
@@ -269,18 +286,24 @@ def write_table(
     all_colors: AllColorsOpt = False,
 ) -> None:
     """Build 3_evidence_table.xlsx deterministically + optional agent JSON overrides."""
+    log_step(f"Extracting target cells from {xlsx}...")
     cells = _extract_target_cells(
         xlsx,
         color=color,
         select_color=select_color,
         all_colors=all_colors,
     )
+    log_step(f"Indexing {len(pdfs)} PDF(s)...")
     index = PdfCorpusIndex(list(pdfs))
     libs = _load_relevant_libraries(pdfs, lib_dir)
-    base_rows = {
-        cell.item_id: deterministic_fallback_row(cell, _find_combined_candidates(cell, index, libs, 5))
-        for cell in cells
-    }
+    log_step(f"Matching {len(cells)} cell(s) deterministically...")
+    base_rows: dict[str, EvidenceRow] = {}
+    with progress_task("Finding candidates", total=len(cells)) as task:
+        for cell in cells:
+            base_rows[cell.item_id] = deterministic_fallback_row(
+                cell, _find_combined_candidates(cell, index, libs, 5)
+            )
+            task.advance(1)
 
     if decisions_json:
         raw_data = json.loads(Path(decisions_json).read_text(encoding="utf-8"))
@@ -327,6 +350,7 @@ def match(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
+    log_step(f"Extracting target cells from {xlsx}...")
     cells = _extract_target_cells(
         xlsx,
         color=color,
@@ -334,6 +358,7 @@ def match(
         all_colors=all_colors,
     )
     if cells:
+        log_step(f"Extracting workbook context for {len(cells)} cell(s) with {model}...")
         sheet_dump = dump_workbook_context(xlsx, cells)
         cells = extract_context_with_llm(
             sheet_dump,
@@ -342,9 +367,12 @@ def match(
             base_url=base_url,
             api_key=resolved_key,
         )
+    log_step(f"Indexing {len(pdfs)} PDF(s)...")
     index = PdfCorpusIndex(list(pdfs))
     libs = _load_relevant_libraries(pdfs, lib_dir)
+    log_step(f"Searching candidates for {len(cells)} cell(s)...")
     pairs = [(cell, _find_combined_candidates(cell, index, libs, top_k)) for cell in cells]
+    log_step(f"Matching {len(pairs)} cell(s) with {model}...")
     rows = match_cells_with_local_llm(pairs, model=model, base_url=base_url, api_key=resolved_key)
     table_path = write_evidence_table(rows, Path(out_dir) / "3_evidence_table.xlsx")
     print(f"Matched {len(rows)} items with model '{model}' -> {table_path}")
@@ -365,6 +393,7 @@ def render(
 ) -> None:
     """Deterministically render marked sheet PDF & marked source PDFs from 3_evidence_table.xlsx."""
     rows = read_evidence_table(table)
+    log_step(f"Rendering deliverables for {len(rows)} row(s) -> {out_dir}...")
     src_pdfs = _resolve_source_pdfs(rows, pdfs or [], Path(xlsx).resolve().parent)
     summary = render_all_deliverables(
         xlsx_path=xlsx,
@@ -424,6 +453,94 @@ def auto(
     )
 
 
+@app.command("build-library")
+def build_library(
+    pdfs: Annotated[list[str], typer.Argument(help="Reference PDFs to extract and filter")],
+    lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
+    systemone_model: Annotated[
+        str,
+        typer.Option(
+            "--systemone-model",
+            envvar="MARKVAL_SYSTEMONE_MODEL",
+            help="System One model name for noise filtering (e.g. 'kev:latest')",
+        ),
+    ] = DEFAULT_SYSTEMONE_MODEL or "kev:latest",
+    systemone_base_url: Annotated[
+        str,
+        typer.Option(
+            "--systemone-base-url",
+            envvar="MARKVAL_SYSTEMONE_BASE_URL",
+            help="System One endpoint base URL",
+        ),
+    ] = DEFAULT_SYSTEMONE_BASE_URL,
+    threshold: Annotated[
+        float,
+        typer.Option("--threshold", help="Minimum P(keep) threshold in [0.0, 1.0]"),
+    ] = 0.5,
+    concurrency: Annotated[
+        int,
+        typer.Option("--concurrency", help="Parallel /v1/systemone requests"),
+    ] = 4,
+    rebuild: Annotated[
+        bool,
+        typer.Option("--rebuild", help="Re-extract from PDF instead of filtering existing library JSON"),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Report record counts without writing JSON files"),
+    ] = False,
+) -> None:
+    """Build or clean per-literature library JSONs using a System One decision model."""
+    for idx, pdf in enumerate(pdfs, start=1):
+        pdf_path = Path(pdf).resolve()
+        if not pdf_path.exists():
+            typer.echo(f"Error: PDF not found: {pdf}", err=True)
+            raise typer.Exit(code=1)
+
+        log_step(f"[{idx}/{len(pdfs)}] Processing {pdf_path.name}...")
+        existing = None if rebuild else load_library_doc(pdf_path, lib_dir=lib_dir, auto_create=False)
+        if existing is not None:
+            before_count = len(existing.records)
+            log_step(f"Filtering {before_count} existing records with {systemone_model}...")
+            doc = filter_library_doc(
+                existing,
+                pdf_path=pdf_path,
+                systemone_model=systemone_model,
+                systemone_base_url=systemone_base_url,
+                systemone_threshold=threshold,
+                systemone_concurrency=concurrency,
+            )
+            mode = "filtered"
+        else:
+            log_step(f"Extracting draft records from {pdf_path.name}...")
+            raw_doc = build_library_draft(pdf_path)
+            before_count = len(raw_doc.records)
+            log_step(f"Filtering {before_count} draft records with {systemone_model}...")
+            doc = filter_library_doc(
+                raw_doc,
+                pdf_path=pdf_path,
+                systemone_model=systemone_model,
+                systemone_base_url=systemone_base_url,
+                systemone_threshold=threshold,
+                systemone_concurrency=concurrency,
+            )
+            mode = "rebuilt"
+
+        after_count = len(doc.records)
+        reduction = ((before_count - after_count) / before_count * 100.0) if before_count else 0.0
+        if dry_run:
+            print(
+                f"[dry-run] {pdf_path.name} ({mode}): {before_count} -> {after_count} records "
+                f"(-{reduction:.1f}%)"
+            )
+        else:
+            out_path = save_library_doc(doc, lib_dir=lib_dir)
+            print(
+                f"{pdf_path.name} ({mode}): {before_count} -> {after_count} records "
+                f"(-{reduction:.1f}%) -> {out_path}"
+            )
+
+
 @app.command()
 def studio(
     pdfs: Annotated[list[str] | None, typer.Argument(help="Reference PDFs (defaults to *.pdf in current directory)")] = None,
@@ -431,6 +548,26 @@ def studio(
     model: Annotated[str, typer.Option("--model", help="LLM model for BBox field suggestions")] = DEFAULT_MODEL,
     base_url: Annotated[str, typer.Option("--base-url", help="OpenAI-compatible API base URL")] = DEFAULT_BASE_URL,
     api_key: ApiKeyOpt = None,
+    systemone_model: Annotated[
+        str,
+        typer.Option(
+            "--systemone-model",
+            envvar="MARKVAL_SYSTEMONE_MODEL",
+            help="Optional System One model for draft noise filtering (e.g. 'kev:latest')",
+        ),
+    ] = DEFAULT_SYSTEMONE_MODEL,
+    systemone_base_url: Annotated[
+        str,
+        typer.Option(
+            "--systemone-base-url",
+            envvar="MARKVAL_SYSTEMONE_BASE_URL",
+            help="System One endpoint base URL",
+        ),
+    ] = DEFAULT_SYSTEMONE_BASE_URL,
+    systemone_threshold: Annotated[
+        float,
+        typer.Option("--systemone-threshold", help="Minimum P(keep) threshold in [0.0, 1.0]"),
+    ] = 0.5,
     port: Annotated[int, typer.Option("--port")] = 8765,
     no_open: Annotated[bool, typer.Option("--no-open", help="Do not open browser automatically")] = False,
 ) -> None:
@@ -453,10 +590,14 @@ def studio(
         model=model,
         base_url=base_url,
         api_key=api_key,
+        systemone_model=systemone_model,
+        systemone_base_url=systemone_base_url,
+        systemone_threshold=systemone_threshold,
     )
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_logging()
     try:
         app(args=argv)
     except SystemExit as exc:

@@ -22,6 +22,7 @@ from .library import (
 from .local_llm import DEFAULT_BASE_URL, DEFAULT_MODEL, suggest_curated_record_with_llm
 from .models import SourceLibraryDoc
 from .pdf_search import extract_page_lines
+from .systemone import DEFAULT_SYSTEMONE_BASE_URL, DEFAULT_SYSTEMONE_MODEL
 from .text_utils import canonical_nuclide, normalize_text, parse_pdf_number
 
 
@@ -54,12 +55,18 @@ class StudioState:
         model: str = DEFAULT_MODEL,
         base_url: str = DEFAULT_BASE_URL,
         api_key: str | None = None,
+        systemone_model: str = DEFAULT_SYSTEMONE_MODEL,
+        systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+        systemone_threshold: float = 0.5,
     ) -> None:
         self.lib_dir = Path(lib_dir).resolve()
         self.lib_dir.mkdir(parents=True, exist_ok=True)
         self.model = model
         self.base_url = base_url
         self.api_key = api_key
+        self.systemone_model = systemone_model
+        self.systemone_base_url = systemone_base_url
+        self.systemone_threshold = systemone_threshold
         self.pdf_by_name: dict[str, Path] = {}
         for p in pdf_paths:
             path = Path(p).resolve()
@@ -110,10 +117,22 @@ class StudioState:
     def load_doc(self, pdf_name: str, rebuild: bool = False) -> dict:
         pdf_path = self._get_pdf_path(pdf_name)
         if rebuild:
-            doc = build_library_draft(pdf_path)
+            doc = build_library_draft(
+                pdf_path,
+                systemone_model=self.systemone_model or None,
+                systemone_base_url=self.systemone_base_url,
+                systemone_threshold=self.systemone_threshold,
+            )
             save_library_doc(doc, self.lib_dir)
         else:
-            loaded = load_library_doc(pdf_path, self.lib_dir, auto_create=True)
+            loaded = load_library_doc(
+                pdf_path,
+                self.lib_dir,
+                auto_create=True,
+                systemone_model=self.systemone_model or None,
+                systemone_base_url=self.systemone_base_url,
+                systemone_threshold=self.systemone_threshold,
+            )
             assert loaded is not None
             doc = loaded
 
@@ -339,6 +358,9 @@ def run_studio_server(
     model: str = DEFAULT_MODEL,
     base_url: str = DEFAULT_BASE_URL,
     api_key: str | None = None,
+    systemone_model: str = DEFAULT_SYSTEMONE_MODEL,
+    systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+    systemone_threshold: float = 0.5,
 ) -> None:
     state = StudioState(
         pdf_paths=pdf_paths,
@@ -346,6 +368,9 @@ def run_studio_server(
         model=model,
         base_url=base_url,
         api_key=api_key,
+        systemone_model=systemone_model,
+        systemone_base_url=systemone_base_url,
+        systemone_threshold=systemone_threshold,
     )
     url = f"http://{host}:{port}"
     print(f"markval studio running at {url}")

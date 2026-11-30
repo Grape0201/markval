@@ -15,7 +15,12 @@ from .models import (
     SourceLibraryDoc,
     dedupe_candidates,
 )
-from .pdf_search import LineEntry, PdfCorpusIndex
+from .pdf_search import IndexedPage, LineEntry, PdfCorpusIndex
+from .systemone import (
+    DEFAULT_SYSTEMONE_BASE_URL,
+    LineContextItem,
+    SystemOneFilter,
+)
 from .text_utils import (
     COMMON_UNANCHORED_NUMBERS,
     canonical_nuclide,
@@ -73,16 +78,53 @@ def _detect_row_anchor(
     return "", "", None, last_anchor
 
 
-def build_library_draft(pdf_path: str | Path) -> SourceLibraryDoc:
-    """Mechanically extract an initial curated library draft from a reference PDF."""
+def _resolve_systemone_filter(
+    *,
+    systemone_filter: SystemOneFilter | None = None,
+    systemone_model: str | None = None,
+    systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+    systemone_threshold: float = 0.5,
+    systemone_concurrency: int = 4,
+) -> SystemOneFilter | None:
+    if systemone_filter is not None:
+        return systemone_filter
+    model = (systemone_model or "").strip()
+    if not model:
+        return None
+    return SystemOneFilter(
+        model=model,
+        base_url=systemone_base_url,
+        threshold=systemone_threshold,
+        concurrency=systemone_concurrency,
+    )
+
+
+def build_library_draft(
+    pdf_path: str | Path,
+    *,
+    systemone_filter: SystemOneFilter | None = None,
+    systemone_model: str | None = None,
+    systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+    systemone_threshold: float = 0.5,
+    systemone_concurrency: int = 4,
+) -> SourceLibraryDoc:
+    """Mechanically extract an initial curated library draft, optionally filtered by a System One model."""
     path = Path(pdf_path).resolve()
     index = PdfCorpusIndex([path])
     pages = index.pages_by_pdf.get(path.name, [])
     meta = index.doc_meta_by_pdf.get(path.name, "")
     category = _infer_category(meta, path.stem)
 
-    records: list[CuratedRecord] = []
-    rec_seq = 1
+    s1_filter = _resolve_systemone_filter(
+        systemone_filter=systemone_filter,
+        systemone_model=systemone_model,
+        systemone_base_url=systemone_base_url,
+        systemone_threshold=systemone_threshold,
+        systemone_concurrency=systemone_concurrency,
+    )
+
+    staged: list[tuple[tuple[int, int], CuratedRecord]] = []
+    line_items: list[LineContextItem] = []
 
     for pg in pages:
         last_anchor: tuple[int, str, str, fitz.Rect] | None = None
@@ -94,26 +136,58 @@ def build_library_draft(pdf_path: str | Path) -> SourceLibraryDoc:
             row_anchor, raw_anchor, anchor_rect, last_anchor = _detect_row_anchor(
                 line, l_idx, len(row_spans), last_anchor
             )
+            line_recs: list[CuratedRecord] = []
             for ws in row_spans:
                 if anchor_rect is not None and ws.rect == anchor_rect:
                     continue
-                records.append(
-                    CuratedRecord(
-                        id=f"rec_{rec_seq:05d}",
+                rec = CuratedRecord(
+                    id="",
+                    pdf_page=pg.pdf_page,
+                    doc_page=pg.doc_page,
+                    section=pg.section_hint,
+                    anchor_text=row_anchor,
+                    raw_anchor=raw_anchor,
+                    source_token=ws.norm,
+                    numeric_value=ws.num,
+                    anchor_bbox=_rect_to_list(anchor_rect),
+                    value_bbox=_rect_to_list(ws.rect),
+                    origin="auto",
+                    verified=False,
+                )
+                line_recs.append(rec)
+
+            if not line_recs:
+                continue
+
+            key = (pg.pdf_page, l_idx)
+            for rec in line_recs:
+                staged.append((key, rec))
+
+            if s1_filter is not None:
+                prev_txt = pg.lines[l_idx - 1].text if l_idx > 0 else ""
+                next_txt = pg.lines[l_idx + 1].text if l_idx + 1 < len(pg.lines) else ""
+                line_items.append(
+                    LineContextItem(
+                        key=key,
+                        pdf_name=path.name,
                         pdf_page=pg.pdf_page,
-                        doc_page=pg.doc_page,
-                        section=pg.section_hint,
-                        anchor_text=row_anchor,
-                        raw_anchor=raw_anchor,
-                        source_token=ws.norm,
-                        numeric_value=ws.num,
-                        anchor_bbox=_rect_to_list(anchor_rect),
-                        value_bbox=_rect_to_list(ws.rect),
-                        origin="auto",
-                        verified=False,
+                        section_hint=pg.section_hint,
+                        prev_line=prev_txt,
+                        target_line=line.text,
+                        next_line=next_txt,
+                        anchor_text=row_anchor or raw_anchor,
+                        sample_tokens=[r.source_token for r in line_recs],
                     )
                 )
-                rec_seq += 1
+
+    if s1_filter is not None and line_items:
+        kept_keys = s1_filter.filter_keys(line_items)
+        staged = [(k, r) for k, r in staged if k in kept_keys]
+
+    records = [
+        rec.model_copy(update={"id": f"rec_{idx:05d}"})
+        for idx, (_, rec) in enumerate(staged, start=1)
+    ]
 
     return SourceLibraryDoc(
         schema_version=1,
@@ -124,6 +198,115 @@ def build_library_draft(pdf_path: str | Path) -> SourceLibraryDoc:
         category=category,
         records=records,
     )
+
+
+def _match_page_line(pg: IndexedPage, rec: CuratedRecord) -> tuple[int, LineEntry] | None:
+    if rec.value_bbox and len(rec.value_bbox) == 4:
+        y0 = rec.value_bbox[1]
+        best: tuple[float, int, LineEntry] | None = None
+        for idx, line in enumerate(pg.lines):
+            dist = abs(line.y0 - y0)
+            if dist <= 6.0 and (best is None or dist < best[0]):
+                best = (dist, idx, line)
+        if best is not None:
+            return best[1], best[2]
+    return None
+
+
+def filter_library_doc(
+    doc: SourceLibraryDoc,
+    pdf_path: str | Path | None = None,
+    *,
+    systemone_filter: SystemOneFilter | None = None,
+    systemone_model: str | None = None,
+    systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+    systemone_threshold: float = 0.5,
+    systemone_concurrency: int = 4,
+) -> SourceLibraryDoc:
+    """Filter noisy auto-extracted records in an existing library doc using a System One model.
+
+    Records with `verified=True` or `origin != "auto"` are always preserved.
+    """
+    s1_filter = _resolve_systemone_filter(
+        systemone_filter=systemone_filter,
+        systemone_model=systemone_model,
+        systemone_base_url=systemone_base_url,
+        systemone_threshold=systemone_threshold,
+        systemone_concurrency=systemone_concurrency,
+    )
+    if s1_filter is None:
+        return doc
+
+    pages_by_num: dict[int, IndexedPage] = {}
+    resolved_pdf = Path(pdf_path).resolve() if pdf_path else (Path(doc.pdf_path) if doc.pdf_path else None)
+    if resolved_pdf is not None and resolved_pdf.exists():
+        idx = PdfCorpusIndex([resolved_pdf])
+        for pg in idx.pages_by_pdf.get(resolved_pdf.name, []):
+            pages_by_num[pg.pdf_page] = pg
+
+    groups: dict[tuple[int, int], list[CuratedRecord]] = {}
+    line_items: dict[tuple[int, int], LineContextItem] = {}
+
+    for rec_idx, rec in enumerate(doc.records):
+        if rec.verified or rec.origin != "auto":
+            continue
+        pg = pages_by_num.get(rec.pdf_page)
+        matched_line = _match_page_line(pg, rec) if pg is not None else None
+        if matched_line is not None and pg is not None:
+            l_idx, line = matched_line
+            key = (rec.pdf_page, l_idx)
+            prev_txt = pg.lines[l_idx - 1].text if l_idx > 0 else ""
+            next_txt = pg.lines[l_idx + 1].text if l_idx + 1 < len(pg.lines) else ""
+            target_txt = line.text
+            sec_hint = rec.section or pg.section_hint
+        else:
+            y_bucket = round(rec.value_bbox[1] * 2) if rec.value_bbox and len(rec.value_bbox) == 4 else -rec_idx - 1
+            key = (rec.pdf_page, y_bucket)
+            prev_txt = ""
+            next_txt = ""
+            target_txt = f"{rec.raw_anchor or rec.anchor_text} {rec.source_token}".strip()
+            sec_hint = rec.section
+
+        groups.setdefault(key, []).append(rec)
+        if key not in line_items:
+            line_items[key] = LineContextItem(
+                key=key,
+                pdf_name=doc.source_pdf,
+                pdf_page=rec.pdf_page,
+                section_hint=sec_hint,
+                prev_line=prev_txt,
+                target_line=target_txt,
+                next_line=next_txt,
+                anchor_text=rec.anchor_text or rec.raw_anchor,
+                sample_tokens=[],
+            )
+
+    if not line_items:
+        return doc
+
+    enriched_items = [
+        LineContextItem(
+            key=it.key,
+            pdf_name=it.pdf_name,
+            pdf_page=it.pdf_page,
+            section_hint=it.section_hint,
+            prev_line=it.prev_line,
+            target_line=it.target_line,
+            next_line=it.next_line,
+            anchor_text=it.anchor_text,
+            sample_tokens=[r.source_token for r in groups[it.key]],
+        )
+        for it in line_items.values()
+    ]
+    kept_keys = s1_filter.filter_keys(enriched_items)
+    kept_auto_ids = {id(r) for k in kept_keys for r in groups[k]}
+
+    filtered_records = [
+        rec
+        for rec in doc.records
+        if rec.verified or rec.origin != "auto" or id(rec) in kept_auto_ids
+    ]
+    return doc.model_copy(update={"records": filtered_records})
 
 
 def save_library_doc(doc: SourceLibraryDoc, lib_dir: str | Path = DEFAULT_LIB_DIR) -> Path:
@@ -137,12 +320,21 @@ def load_library_doc(
     pdf_path: str | Path,
     lib_dir: str | Path = DEFAULT_LIB_DIR,
     auto_create: bool = False,
+    *,
+    systemone_model: str | None = None,
+    systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+    systemone_threshold: float = 0.5,
 ) -> SourceLibraryDoc | None:
     json_path = library_json_path(pdf_path, lib_dir)
     if json_path.exists():
         return SourceLibraryDoc.model_validate_json(json_path.read_text(encoding="utf-8"))
     if auto_create:
-        doc = build_library_draft(pdf_path)
+        doc = build_library_draft(
+            pdf_path,
+            systemone_model=systemone_model,
+            systemone_base_url=systemone_base_url,
+            systemone_threshold=systemone_threshold,
+        )
         save_library_doc(doc, lib_dir)
         return doc
     return None

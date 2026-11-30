@@ -634,3 +634,86 @@ def test_generic_structural_domain_lookup_and_render(tmp_path: Path) -> None:
     assert summary.marked_sheet_pdf is not None and summary.marked_sheet_pdf.exists()
     assert len(summary.marked_source_pdfs) == 1
     assert summary.marked_source_pdfs[0].exists()
+
+
+def test_systemone_library_draft_and_filter_preserves_verified(tmp_path: Path) -> None:
+    import json
+
+    import httpx
+
+    from markval.library import build_library_draft, filter_library_doc
+    from markval.systemone import SystemOneFilter
+
+    pdf_path = tmp_path / "noisy_spec.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=595, height=842)
+        page.insert_text((72, 60), "Publication 116")
+        page.insert_text((72, 80), "Copyright 2022")
+        page.insert_text((72, 120), "Table 3.1 Material Constants")
+        page.insert_text((72, 140), "SS400   245   205")
+        doc.save(pdf_path)
+
+    seen_endpoints: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_endpoints.append(request.url.path)
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["model"] == "kev:latest"
+        assert "keep_record" in body["questions"]
+        state = body["state"]
+        is_data = "SS400" in state
+        return httpx.Response(
+            200,
+            json={
+                "model": "kev:latest",
+                "answers": {
+                    "keep_record": {
+                        "type": "choice",
+                        "choice": "keep" if is_data else "drop",
+                        "probabilities": {
+                            "keep": 0.92 if is_data else 0.12,
+                            "drop": 0.08 if is_data else 0.88,
+                        },
+                    }
+                },
+            },
+        )
+
+    s1 = SystemOneFilter(
+        model="kev:latest",
+        base_url="http://localhost:11434",
+        threshold=0.5,
+        concurrency=1,
+        transport=httpx.MockTransport(handler),
+    )
+
+    raw_doc = build_library_draft(pdf_path)
+    assert len(raw_doc.records) >= 4
+
+    filtered_draft = build_library_draft(pdf_path, systemone_filter=s1)
+    assert seen_endpoints and all(p == "/v1/systemone" for p in seen_endpoints)
+    tokens = [r.source_token for r in filtered_draft.records]
+    assert "245" in tokens
+    assert "205" in tokens
+    assert "116" not in tokens
+    assert "2022" not in tokens
+
+    raw_doc.records.insert(
+        0,
+        CuratedRecord(
+            id="rec_human_1",
+            pdf_page=1,
+            anchor_text="Publication",
+            raw_anchor="Publication",
+            source_token="116",
+            numeric_value=116.0,
+            origin="human",
+            verified=True,
+        ),
+    )
+    cleaned = filter_library_doc(raw_doc, pdf_path=pdf_path, systemone_filter=s1)
+    cleaned_ids = {r.id for r in cleaned.records}
+    cleaned_tokens = [r.source_token for r in cleaned.records]
+    assert "rec_human_1" in cleaned_ids
+    assert "245" in cleaned_tokens
+    assert "2022" not in cleaned_tokens
