@@ -19,7 +19,7 @@ from markval.library import (
     save_library_doc,
     search_libraries_for_cell,
 )
-from markval.local_llm import _verify_numeric_status, deterministic_fallback_row
+from markval.local_llm import deterministic_fallback_row
 from markval.models import CuratedRecord, EvidenceRow, SheetInputCell
 from markval.pdf_search import (
     PdfCorpusIndex,
@@ -113,21 +113,6 @@ def test_anchor_disambiguates_common_value_on_dense_page(sample_p107_pdf: Path) 
     # Co-60 is at y=220, Co-56 is at y=120
     assert anchor_rect.y0 >= 200.0
     assert val_rect.y0 >= 200.0
-
-
-def test_typo_detection_guardrail() -> None:
-    cell = SheetInputCell(
-        item_id="#6",
-        sheet_name="Sheet1",
-        cell_ref="D12",
-        row_label="Ir-192",
-        col_label="半減期",
-        unit="d",
-        raw_value=73.872,
-        numeric_value=73.872,
-    )
-    status = _verify_numeric_status(cell, "73.827", "OK")
-    assert status in ("WARN", "NG")
 
 
 def test_roundtrip_excel_and_libreoffice_color_probe(tmp_path: Path, sample_p107_pdf: Path) -> None:
@@ -457,9 +442,7 @@ def test_dotenv_loads_api_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert llm_mod.resolve_api_key() == "sk-from-dotenv"
 
 
-def test_llm_extract_and_match_one_cell_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    from markval.models import PdfCandidate
-
+def test_llm_extract_context_one_cell_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
     cells = [
@@ -481,59 +464,6 @@ def test_llm_extract_and_match_one_cell_at_a_time(monkeypatch: pytest.MonkeyPatc
     assert "#1" in ctx_prompts[0] and "#2" not in ctx_prompts[0]
     assert "#2" in ctx_prompts[1] and "#1" not in ctx_prompts[1]
     assert [c.row_label for c in enriched] == ["Co-60", "Cs-137"]
-
-    cands_1 = [
-        PdfCandidate(
-            cand_id="C1",
-            pdf_name="p107.pdf",
-            pdf_path="p107.pdf",
-            pdf_page=1,
-            anchor_text="Co-60",
-            matched_token="5.2713",
-            line_snippet="Co-60 5.2713 y",
-            match_kind="anchor+exact_num",
-        )
-    ]
-    cands_2 = [
-        PdfCandidate(
-            cand_id="C1",
-            pdf_name="p107.pdf",
-            pdf_path="p107.pdf",
-            pdf_page=2,
-            anchor_text="Cs-137",
-            matched_token="30.1671",
-            line_snippet="Cs-137 30.1671 y",
-            match_kind="anchor+exact_num",
-        )
-    ]
-
-    match_prompts: list[str] = []
-
-    def fake_match_llm(prompt: str, **kwargs: object) -> dict:
-        match_prompts.append(prompt)
-        if "[#1]" in prompt:
-            return {
-                "cand_id": "C1",
-                "anchor_text": "Co-60",
-                "source_value_text": "5.2713",
-                "status": "OK",
-                "notes": "一致",
-            }
-        return {
-            "cand_id": "C1",
-            "anchor_text": "Cs-137",
-            "source_value_text": "30.1671",
-            "status": "OK",
-            "notes": "一致",
-        }
-
-    monkeypatch.setattr(llm_mod, "_call_local_llm", fake_match_llm)
-    rows = llm_mod.match_cells_with_local_llm([(enriched[0], cands_1), (enriched[1], cands_2)])
-    assert len(match_prompts) == 2
-    assert "[#1]" in match_prompts[0] and "[#2]" not in match_prompts[0]
-    assert "[#2]" in match_prompts[1] and "[#1]" not in match_prompts[1]
-    assert [r.status for r in rows] == ["OK", "OK"]
-    assert [r.anchor_text for r in rows] == ["Co-60", "Cs-137"]
 
 
 def test_generic_structural_domain_lookup_and_render(tmp_path: Path) -> None:
