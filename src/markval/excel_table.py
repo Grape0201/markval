@@ -8,7 +8,7 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from .models import EvidenceRow, parse_match_status
+from .models import EvidenceRow, format_bbox, parse_bbox, parse_match_status
 
 COLUMNS: list[tuple[str, str, int]] = [
     ("item_id", "照合ID", 9),
@@ -24,6 +24,8 @@ COLUMNS: list[tuple[str, str, int]] = [
     ("source_value_text", "出典記載値", 16),
     ("status", "判定", 12),
     ("notes", "備考・根拠メモ", 42),
+    ("value_bbox", "値座標(pt)", 22),
+    ("anchor_bbox", "アンカー座標(pt)", 22),
 ]
 
 _STATUS_FILLS: dict[str, PatternFill] = {
@@ -66,13 +68,17 @@ def write_evidence_table(rows: list[EvidenceRow], out_path: str | Path) -> Path:
         data = row.model_dump()
         row_fill = _STATUS_FILLS.get(row.status, _STATUS_FILLS["UNRESOLVED"])
         for col_idx, (field_name, _, _) in enumerate(COLUMNS, start=1):
-            cell = ws.cell(r_idx, col_idx, data[field_name])
+            raw_val = data[field_name]
+            cell_val = format_bbox(raw_val) if field_name in ("value_bbox", "anchor_bbox") else raw_val
+            cell = ws.cell(r_idx, col_idx, cell_val)
             cell.font = status_font if field_name == "status" else body_font
             cell.border = border
             if field_name in ("item_id", "cell_ref", "pdf_page", "status", "unit"):
                 cell.alignment = Alignment(horizontal="center", vertical="center")
             elif field_name == "sheet_value":
                 cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif field_name in ("value_bbox", "anchor_bbox"):
+                cell.alignment = Alignment(horizontal="left", vertical="center")
             else:
                 cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
             if field_name == "status":
@@ -133,6 +139,8 @@ def read_evidence_table(xlsx_path: str | Path) -> list[EvidenceRow]:
                     source_value_text=str(rec.get("source_value_text") or "").strip(),
                     status=parse_match_status(rec.get("status")),
                     notes=str(rec.get("notes") or "").strip(),
+                    value_bbox=parse_bbox(rec.get("value_bbox")),
+                    anchor_bbox=parse_bbox(rec.get("anchor_bbox")),
                 )
             )
         return rows

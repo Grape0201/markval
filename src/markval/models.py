@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Sequence
 from typing import Literal
 
@@ -27,6 +29,46 @@ def format_doc_location(doc_page: str, section_hint: str) -> str:
     """Format a human-readable document page + section string."""
     parts = [p for p in (f"p.{doc_page}" if doc_page else "", section_hint) if p]
     return " ".join(parts)
+
+
+def parse_bbox(raw: object) -> list[float] | None:
+    """Parse a 4-element [x0, y0, x1, y1] bounding box from a sequence or comma/space-separated string."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        cleaned = raw.strip().strip("[]()")
+        if not cleaned:
+            return None
+        parts: Sequence[object] = [p for p in re.split(r"[\s,]+", cleaned) if p]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        parts = raw
+    else:
+        return None
+
+    if len(parts) != 4:
+        return None
+    vals: list[float] = []
+    for p in parts:
+        if isinstance(p, bool):
+            return None
+        try:
+            v = float(str(p).strip())
+        except ValueError:
+            return None
+        if not math.isfinite(v):
+            return None
+        vals.append(round(v, 2))
+    if vals[2] <= vals[0] or vals[3] <= vals[1]:
+        return None
+    return vals
+
+
+def format_bbox(bbox: Sequence[float] | None) -> str:
+    """Format a 4-element bounding box as 'x0,y0,x1,y1', or '' if absent/invalid."""
+    parsed = parse_bbox(bbox)
+    if parsed is None:
+        return ""
+    return ",".join(f"{v:.2f}" for v in parsed)
 
 
 def dedupe_candidates(candidates: Sequence[PdfCandidate], max_results: int) -> list[PdfCandidate]:
@@ -90,6 +132,8 @@ class PdfCandidate(BaseModel):
     numeric_value: float | None = None
     match_kind: str = ""
     rel_error: float | None = None
+    anchor_bbox: list[float] | None = None  # [x0, y0, x1, y1] in PDF pt
+    value_bbox: list[float] | None = None  # [x0, y0, x1, y1] in PDF pt
 
 
 class EvidenceRow(BaseModel):
@@ -108,6 +152,8 @@ class EvidenceRow(BaseModel):
     source_value_text: str = ""
     status: MatchStatus = "UNRESOLVED"
     notes: str = ""
+    anchor_bbox: list[float] | None = None  # [x0, y0, x1, y1] in PDF pt
+    value_bbox: list[float] | None = None  # [x0, y0, x1, y1] in PDF pt
 
 
 class CuratedRecord(BaseModel):

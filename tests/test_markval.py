@@ -1087,3 +1087,168 @@ def test_systemone_api_key_header_and_env_resolution(monkeypatch: pytest.MonkeyP
     )
     matcher_no_key.match_all([(cell, [cand])])
     assert seen_no_auth == [None]
+
+
+def test_bbox_propagates_from_extraction_through_table_to_render(
+    tmp_path: Path,
+    sample_p107_pdf: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from markval.highlighter import render_marked_source_pdfs
+    from markval.models import parse_bbox
+    from markval.systemone import match_cells_with_systemone
+
+    # 1. Extraction produces value_bbox and anchor_bbox on PdfCandidate
+    idx = PdfCorpusIndex([sample_p107_pdf])
+    cell = SheetInputCell(
+        item_id="#1",
+        sheet_name="Sheet1",
+        cell_ref="F8",
+        row_label="Cs-137",
+        col_label="分岐比",
+        raw_value=0.94399,
+        numeric_value=0.94399,
+    )
+    cands = idx.find_candidates_for_cell(cell)
+    assert cands
+    top = cands[0]
+    assert top.value_bbox is not None and len(top.value_bbox) == 4
+    assert top.anchor_bbox is not None and len(top.anchor_bbox) == 4
+
+    # 2. Library lookup also preserves CuratedRecord bboxes
+    lib_dir = tmp_path / "lib"
+    doc = load_library_doc(sample_p107_pdf, lib_dir=lib_dir, auto_create=True)
+    assert doc is not None
+    lib_cands = search_libraries_for_cell(cell, {sample_p107_pdf.name: doc})
+    assert lib_cands
+    lib_match = next(c for c in lib_cands if c.matched_token == top.matched_token)
+    assert lib_match.value_bbox == top.value_bbox
+    assert lib_match.anchor_bbox == top.anchor_bbox
+
+    # 3. Matching (both SystemOne and deterministic fallback) propagates bboxes to EvidenceRow
+    fb_row = deterministic_fallback_row(cell, cands)
+    assert fb_row.value_bbox == top.value_bbox
+    assert fb_row.anchor_bbox == top.anchor_bbox
+
+    def s1_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"answers": {"candidate": {"type": "choice", "choice": "C1", "probabilities": {"C1": 0.95}}}},
+        )
+
+    s1_rows = match_cells_with_systemone(
+        [(cell, cands)],
+        model="kev:latest",
+        concurrency=1,
+        transport=httpx.MockTransport(s1_handler),
+    )
+    assert s1_rows[0].value_bbox == top.value_bbox
+    assert s1_rows[0].anchor_bbox == top.anchor_bbox
+
+    # 4. 3_evidence_table.xlsx round-trips value_bbox and anchor_bbox
+    table_path = write_evidence_table(s1_rows, tmp_path / "3_evidence_table.xlsx")
+    loaded_rows = read_evidence_table(table_path)
+    assert len(loaded_rows) == 1
+    assert loaded_rows[0].value_bbox == parse_bbox(top.value_bbox)
+    assert loaded_rows[0].anchor_bbox == parse_bbox(top.anchor_bbox)
+
+    # 5. Rendering uses stored bbox directly without invoking locate_evidence_rect
+    def _fail_if_called(*_args: object, **_kwargs: object) -> tuple[None, None]:
+        raise AssertionError("locate_evidence_rect should not be called when value_bbox is present")
+
+    monkeypatch.setattr("markval.highlighter.locate_evidence_rect", _fail_if_called)
+
+    # Even if source_value_text was edited/formatted differently, stored value_bbox still renders
+    edited_row = loaded_rows[0].model_copy(update={"source_value_text": "unsearchable-display-override"})
+    out_dir = tmp_path / "out_direct"
+    m_pdfs, ex_pdfs, _, placed, _, warnings = render_marked_source_pdfs(
+        [edited_row],
+        {sample_p107_pdf.name: sample_p107_pdf},
+        out_dir,
+    )
+    assert placed == 1
+    assert not warnings
+    assert len(m_pdfs) == 1 and m_pdfs[0].exists()
+    assert len(ex_pdfs) == 1 and ex_pdfs[0].exists()
+
+
+def test_render_falls_back_to_locate_when_bbox_absent(
+    tmp_path: Path,
+    sample_p107_pdf: Path,
+) -> None:
+    from markval.highlighter import render_marked_source_pdfs
+
+    row_no_bbox = EvidenceRow(
+        item_id="#1",
+        sheet_name="Sheet1",
+        cell_ref="C2",
+        item_label="Co-60 / 分岐比",
+        sheet_value=1.0,
+        source_pdf=sample_p107_pdf.name,
+        pdf_page=1,
+        anchor_text="Co-60",
+        source_value_text="1.00",
+        status="OK",
+        value_bbox=None,
+        anchor_bbox=None,
+    )
+    _, _, _, placed, _, warnings = render_marked_source_pdfs(
+        [row_no_bbox],
+        {sample_p107_pdf.name: sample_p107_pdf},
+        tmp_path / "out_fallback",
+    )
+    assert placed == 1
+    assert not warnings
+
+
+def test_write_table_override_clears_stale_bbox(
+    tmp_path: Path,
+    sample_p107_pdf: Path,
+) -> None:
+    import json
+
+    from markval.cli import write_table
+
+    calc_xlsx = tmp_path / "calc.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws["A1"] = "核種"
+    ws["B1"] = "分岐比"
+    ws["A2"] = "Cs-137"
+    ws["B2"] = 0.94399
+    wb.save(calc_xlsx)
+
+    decisions_path = tmp_path / "decisions.json"
+    decisions_path.write_text(
+        json.dumps(
+            {
+                "decisions": [
+                    {
+                        "item_id": "#1",
+                        "pdf_page": 1,
+                        "anchor_text": "Co-60",
+                        "source_value_text": "1.00",
+                        "status": "OK",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    out_table = tmp_path / "3_evidence_table.xlsx"
+    write_table(
+        xlsx=str(calc_xlsx),
+        pdfs=[str(sample_p107_pdf)],
+        decisions_json=str(decisions_path),
+        out_table=str(out_table),
+        all_colors=True,
+    )
+    rows = read_evidence_table(out_table)
+    assert len(rows) == 1
+    assert rows[0].source_value_text == "1.00"
+    assert rows[0].value_bbox is None
+    assert rows[0].anchor_bbox is None

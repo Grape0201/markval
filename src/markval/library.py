@@ -15,7 +15,7 @@ from .models import (
     SourceLibraryDoc,
     dedupe_candidates,
 )
-from .pdf_search import IndexedPage, LineEntry, PdfCorpusIndex
+from .pdf_search import IndexedPage, LineEntry, PdfCorpusIndex, rect_to_bbox
 from .systemone import (
     DEFAULT_SYSTEMONE_BASE_URL,
     LineContextItem,
@@ -50,12 +50,6 @@ def compute_pdf_sha256(pdf_path: Path) -> str:
 def _infer_category(meta_text: str, stem: str) -> str:
     del meta_text
     return stem
-
-
-def _rect_to_list(rect: fitz.Rect | None) -> list[float] | None:
-    if rect is None:
-        return None
-    return [round(rect.x0, 2), round(rect.y0, 2), round(rect.x1, 2), round(rect.y1, 2)]
 
 
 def _detect_row_anchor(
@@ -156,8 +150,8 @@ def build_library_draft(
                     raw_anchor=raw_anchor,
                     source_token=ws.norm,
                     numeric_value=ws.num,
-                    anchor_bbox=_rect_to_list(anchor_rect),
-                    value_bbox=_rect_to_list(ws.rect),
+                    anchor_bbox=rect_to_bbox(anchor_rect),
+                    value_bbox=rect_to_bbox(ws.rect),
                     origin="auto",
                     verified=False,
                 )
@@ -453,6 +447,8 @@ def search_libraries_for_cell(
                         numeric_value=rec.numeric_value,
                         match_kind=kind,
                         rel_error=round(best_rel, 6) if best_rel is not None else None,
+                        anchor_bbox=rec.anchor_bbox,
+                        value_bbox=rec.value_bbox,
                     ),
                 )
             )

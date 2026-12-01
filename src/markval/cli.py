@@ -429,6 +429,16 @@ def write_table(
                 for k, v in ov.items():
                     if k in merged and v is not None:
                         merged[k] = v
+                if "value_bbox" not in ov and any(
+                    k in ov and ov[k] is not None and ov[k] != getattr(base_rows[iid], k)
+                    for k in ("source_pdf", "pdf_page", "source_value_text")
+                ):
+                    merged["value_bbox"] = None
+                if "anchor_bbox" not in ov and any(
+                    k in ov and ov[k] is not None and ov[k] != getattr(base_rows[iid], k)
+                    for k in ("source_pdf", "pdf_page", "anchor_text")
+                ):
+                    merged["anchor_bbox"] = None
                 base_rows[iid] = EvidenceRow(**merged)
             else:
                 base_rows[iid] = EvidenceRow(**ov)

@@ -321,6 +321,8 @@ class SystemOneMatcher:
             source_value_text=chosen.matched_token,
             status=status,
             notes=f"SystemOne: {choice} (一致度={score:.2f})",
+            anchor_bbox=chosen.anchor_bbox,
+            value_bbox=chosen.value_bbox,
         )
 
     def match_all(

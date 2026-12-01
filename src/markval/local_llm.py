@@ -153,6 +153,8 @@ def deterministic_fallback_row(cell: SheetInputCell, cands: list[PdfCandidate]) 
         source_value_text=top.matched_token,
         status=status,
         notes=note,
+        anchor_bbox=top.anchor_bbox,
+        value_bbox=top.value_bbox,
     )
 
 

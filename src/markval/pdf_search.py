@@ -35,6 +35,7 @@ __all__ = [
     "normalize_compact",
     "normalize_text",
     "parse_pdf_number",
+    "rect_to_bbox",
 ]
 
 _SECTION_RE = re.compile(
@@ -178,6 +179,13 @@ def _union_rects(words: list[WordSpan]) -> fitz.Rect:
     for w in words[1:]:
         rect = rect | w.rect
     return rect
+
+
+def rect_to_bbox(rect: fitz.Rect | None) -> list[float] | None:
+    """Convert a PyMuPDF Rect into rounded [x0, y0, x1, y1] coordinates."""
+    if rect is None:
+        return None
+    return [round(rect.x0, 2), round(rect.y0, 2), round(rect.x1, 2), round(rect.y1, 2)]
 
 
 class PdfCorpusIndex:
@@ -349,33 +357,43 @@ class PdfCorpusIndex:
     def _find_anchor_lines(
         pg: IndexedPage,
         anchor_specs: list[tuple[str, str, str | None, float | None]],
-    ) -> dict[int, str]:
-        anchor_lines: dict[int, str] = {}
+    ) -> dict[int, tuple[str, fitz.Rect]]:
+        anchor_lines: dict[int, tuple[str, fitz.Rect]] = {}
         for l_idx, line in enumerate(pg.lines):
             if not line.words:
                 continue
             for a_raw, a_cmp, a_nuc, a_num in anchor_specs:
                 matched_page_tok = ""
+                matched_rect: fitz.Rect | None = None
                 if a_nuc is not None:
                     for w in line.words:
                         if canonical_nuclide(w.norm) == a_nuc:
                             matched_page_tok = w.norm
+                            matched_rect = w.rect
                             break
                     if not matched_page_tok and a_cmp in line.norm_compact and not re.search(
                         rf"{re.escape(a_cmp)}[mnqp0-9]", line.norm_compact
                     ):
                         matched_page_tok = a_raw
+                        for w in line.words:
+                            if a_cmp in normalize_compact(w.norm):
+                                matched_rect = w.rect
+                                break
+                        if matched_rect is None:
+                            matched_rect = line.words[0].rect
                 elif a_num is not None:
                     w0 = line.words[0]
                     if w0.num is not None and abs(w0.num - a_num) <= max(abs(a_num) * 1e-6, 1e-12):
                         matched_page_tok = w0.norm
+                        matched_rect = w0.rect
                 else:
                     for w in line.words:
                         if normalize_compact(w.norm) == a_cmp:
                             matched_page_tok = w.norm
+                            matched_rect = w.rect
                             break
-                if matched_page_tok:
-                    anchor_lines[l_idx] = matched_page_tok
+                if matched_page_tok and matched_rect is not None:
+                    anchor_lines[l_idx] = (matched_page_tok, matched_rect)
                     break
         return anchor_lines
 
@@ -387,7 +405,7 @@ class PdfCorpusIndex:
         pdf_path: str,
         pg: IndexedPage,
         src_bonus: float,
-        anchor_lines: dict[int, str],
+        anchor_lines: dict[int, tuple[str, fitz.Rect]],
         has_anchors: bool,
         scales: list[tuple[float, str]],
         col_x: float | None,
@@ -406,7 +424,7 @@ class PdfCorpusIndex:
                 ws.line_idx in anchor_lines
                 and pg.lines[ws.line_idx].words
                 and ws.rect == pg.lines[ws.line_idx].words[0].rect
-                and canonical_nuclide(anchor_lines[ws.line_idx]) is None
+                and canonical_nuclide(anchor_lines[ws.line_idx][0]) is None
             ):
                 continue
 
@@ -417,13 +435,15 @@ class PdfCorpusIndex:
 
             # Check if an anchor is on the same line or within 3 lines below (for multi-line / sub-item blocks)
             matched_anchor = ""
+            matched_anchor_rect: fitz.Rect | None = None
             anchor_dist = 999
-            for al_idx, a_str in anchor_lines.items():
+            for al_idx, (a_str, a_rect) in anchor_lines.items():
                 max_d = 3 if canonical_nuclide(a_str) is not None else 1
                 dist = ws.line_idx - al_idx
                 if 0 <= dist <= max_d and dist < anchor_dist:
                     anchor_dist = dist
                     matched_anchor = a_str
+                    matched_anchor_rect = a_rect
 
             if not matched_anchor and has_anchors and ws.num in COMMON_UNANCHORED_NUMBERS:
                 continue
@@ -456,15 +476,18 @@ class PdfCorpusIndex:
                 score += 24.0
 
             inferred_anchor = matched_anchor
+            anchor_rect = matched_anchor_rect
             if not inferred_anchor:
                 for w0 in pg.lines[ws.line_idx].words[:3]:
                     if w0.num is None and len(w0.norm) >= 2:
                         inferred_anchor = w0.norm
+                        anchor_rect = w0.rect
                         break
                 if not inferred_anchor and pg.lines[ws.line_idx].words:
                     w_first = pg.lines[ws.line_idx].words[0]
                     if w_first.rect != ws.rect:
                         inferred_anchor = w_first.norm
+                        anchor_rect = w_first.rect
 
             scored.append(
                 (
@@ -482,6 +505,8 @@ class PdfCorpusIndex:
                         numeric_value=ws.num,
                         match_kind=kind,
                         rel_error=round(best_rel, 6),
+                        anchor_bbox=rect_to_bbox(anchor_rect),
+                        value_bbox=rect_to_bbox(ws.rect),
                     ),
                 )
             )
@@ -494,7 +519,7 @@ class PdfCorpusIndex:
         pdf_path: str,
         pg: IndexedPage,
         src_bonus: float,
-        anchor_lines: dict[int, str],
+        anchor_lines: dict[int, tuple[str, fitz.Rect]],
         seen_keys: set[tuple[str, int, int, str]],
     ) -> list[tuple[float, PdfCandidate]]:
         scored: list[tuple[float, PdfCandidate]] = []
@@ -506,7 +531,7 @@ class PdfCorpusIndex:
                 col_header = f"[列: {ht}] "
                 break
 
-        for al_idx, a_str in anchor_lines.items():
+        for al_idx, (a_str, a_rect) in anchor_lines.items():
             key = (pdf_name, pg.pdf_page, al_idx, f"ANCHOR:{a_str}")
             if key in seen_keys:
                 continue
@@ -521,6 +546,7 @@ class PdfCorpusIndex:
             ]
             rep_tok = block_nums[0].norm if block_nums else a_str
             rep_val = block_nums[0].num if block_nums else None
+            rep_rect = block_nums[0].rect if block_nums else a_rect
             score = 140.0 + (15.0 if any(k in pg.section_hint for k in ("表", "別表", "付表", "Table")) else 0.0) + src_bonus
             scored.append(
                 (
@@ -538,6 +564,8 @@ class PdfCorpusIndex:
                         numeric_value=rep_val,
                         match_kind="anchor_row",
                         rel_error=None,
+                        anchor_bbox=rect_to_bbox(a_rect),
+                        value_bbox=rect_to_bbox(rep_rect),
                     ),
                 )
             )
@@ -629,6 +657,13 @@ class PdfCorpusIndex:
                     lo = max(0, l_idx - 1)
                     hi = min(len(pg.lines), l_idx + 2)
                     snippet = " / ".join(normalize_text(pg.lines[k].text) for k in range(lo, hi))
+                    hit_rect: fitz.Rect | None = None
+                    for w in line.words:
+                        if q_cmp in normalize_compact(w.norm):
+                            hit_rect = w.rect
+                            break
+                    if hit_rect is None and line.words:
+                        hit_rect = _union_rects(line.words)
                     out.append(
                         PdfCandidate(
                             cand_id=f"C{len(out) + 1}",
@@ -641,6 +676,7 @@ class PdfCorpusIndex:
                             matched_token=query,
                             line_snippet=snippet[:240],
                             match_kind="text_hit",
+                            value_bbox=rect_to_bbox(hit_rect),
                         )
                     )
                     if len(out) >= max_results:

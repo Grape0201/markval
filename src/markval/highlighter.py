@@ -15,7 +15,7 @@ import openpyxl
 import pymupdf as fitz
 from openpyxl.styles import PatternFill
 
-from .models import EvidenceRow, MatchStatus
+from .models import EvidenceRow, MatchStatus, parse_bbox
 from .pdf_search import locate_evidence_rect
 from .progress import progress_task, status_step
 from .yomitoku_ocr import YomitokuOcrClient
@@ -313,6 +313,35 @@ def render_marked_sheet_pdf(
     return placed, previews, warnings
 
 
+def _resolve_evidence_rects(
+    page: fitz.Page,
+    erow: EvidenceRow,
+    *,
+    ocr_client: YomitokuOcrClient | None,
+    enable_ocr: bool,
+) -> tuple[fitz.Rect | None, fitz.Rect | None]:
+    """Use pre-extracted bounding boxes when available, falling back to text search only if absent."""
+    parsed_val = parse_bbox(erow.value_bbox)
+    if parsed_val is not None:
+        val_rect = fitz.Rect(parsed_val)
+        if not val_rect.is_empty and val_rect.intersects(page.rect):
+            parsed_anchor = parse_bbox(erow.anchor_bbox)
+            anchor_rect: fitz.Rect | None = None
+            if parsed_anchor is not None:
+                cand_anchor = fitz.Rect(parsed_anchor)
+                if not cand_anchor.is_empty and cand_anchor.intersects(page.rect):
+                    anchor_rect = cand_anchor
+            return val_rect, anchor_rect
+
+    return locate_evidence_rect(
+        page,
+        erow.anchor_text,
+        erow.source_value_text,
+        ocr_client=ocr_client,
+        enable_ocr=enable_ocr,
+    )
+
+
 def render_marked_source_pdfs(
     rows: list[EvidenceRow],
     pdf_lookup: dict[str, Path],
@@ -357,10 +386,9 @@ def render_marked_source_pdfs(
                         task.advance(1)
                         continue
                     page = doc[p_idx]
-                    val_rect, anchor_rect = locate_evidence_rect(
+                    val_rect, anchor_rect = _resolve_evidence_rects(
                         page,
-                        erow.anchor_text,
-                        erow.source_value_text,
+                        erow,
                         ocr_client=active_ocr,
                         enable_ocr=enable_ocr,
                     )
