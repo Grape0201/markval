@@ -14,19 +14,16 @@ import markval.local_llm as llm_mod
 from markval.excel_table import read_evidence_table, write_evidence_table
 from markval.highlighter import render_all_deliverables
 from markval.library import (
+    build_library_draft,
     load_all_libraries,
     load_library_doc,
     save_library_doc,
-    search_libraries_for_cell,
 )
 from markval.local_llm import deterministic_fallback_row
 from markval.models import CuratedRecord, EvidenceRow, SheetInputCell
 from markval.pdf_search import (
     PdfCorpusIndex,
-    canonical_nuclide,
-    extract_anchors_from_label,
     locate_evidence_rect,
-    parse_pdf_number,
 )
 from markval.sheet_inspector import (
     dump_workbook_context,
@@ -34,6 +31,11 @@ from markval.sheet_inspector import (
     inspect_workbook,
 )
 from markval.studio_server import StudioState, create_studio_app
+from markval.text_utils import (
+    canonical_nuclide,
+    extract_anchors_from_label,
+    parse_pdf_number,
+)
 
 
 def _make_sample_p107_pdf(path: Path) -> Path:
@@ -232,7 +234,10 @@ def test_curated_library_and_studio_server(tmp_path: Path) -> None:
     suryo_pdf = _make_sample_suryo_pdf(tmp_path / "suryo_sample.pdf")
     lib_dir = tmp_path / "library"
 
-    doc = load_library_doc(suryo_pdf, lib_dir=lib_dir, auto_create=True)
+    assert load_library_doc(suryo_pdf, lib_dir=lib_dir) is None
+    draft = build_library_draft(suryo_pdf)
+    save_library_doc(draft, lib_dir=lib_dir)
+    doc = load_library_doc(suryo_pdf, lib_dir=lib_dir)
     assert doc is not None
     assert (lib_dir / "suryo_sample.json").exists()
 
@@ -269,10 +274,12 @@ def test_curated_library_and_studio_server(tmp_path: Path) -> None:
         raw_value=100000,
         numeric_value=100000.0,
     )
-    cands = search_libraries_for_cell(cell, libs)
+    cands = PdfCorpusIndex([suryo_pdf], libraries=libs).find_candidates_for_cell(cell)
     assert cands
     assert "[確定済み]" in cands[0].line_snippet
     assert "固体・密封でない場合の一般値として優先採用" in cands[0].line_snippet
+    assert cands[0].value_bbox == [70.0, 85.0, 180.0, 110.0]
+    assert sum(1 for c in cands if c.matched_token == "1e5") == 1
 
     state = StudioState([suryo_pdf], lib_dir=lib_dir)
     client = TestClient(create_studio_app(state))
@@ -1117,11 +1124,12 @@ def test_bbox_propagates_from_extraction_through_table_to_render(
     assert top.value_bbox is not None and len(top.value_bbox) == 4
     assert top.anchor_bbox is not None and len(top.anchor_bbox) == 4
 
-    # 2. Library lookup also preserves CuratedRecord bboxes
+    # 2. Unified library lookup preserves CuratedRecord bboxes
     lib_dir = tmp_path / "lib"
-    doc = load_library_doc(sample_p107_pdf, lib_dir=lib_dir, auto_create=True)
+    save_library_doc(build_library_draft(sample_p107_pdf), lib_dir=lib_dir)
+    doc = load_library_doc(sample_p107_pdf, lib_dir=lib_dir)
     assert doc is not None
-    lib_cands = search_libraries_for_cell(cell, {sample_p107_pdf.name: doc})
+    lib_cands = PdfCorpusIndex([sample_p107_pdf], libraries={sample_p107_pdf.name: doc}).find_candidates_for_cell(cell)
     assert lib_cands
     lib_match = next(c for c in lib_cands if c.matched_token == top.matched_token)
     assert lib_match.value_bbox == top.value_bbox
@@ -1252,3 +1260,33 @@ def test_write_table_override_clears_stale_bbox(
     assert rows[0].source_value_text == "1.00"
     assert rows[0].value_bbox is None
     assert rows[0].anchor_bbox is None
+
+
+def test_unified_scoring_ranks_anchored_raw_pdf_above_unanchored_auto_library(
+    tmp_path: Path,
+    sample_p107_pdf: Path,
+) -> None:
+    other_pdf = tmp_path / "other_spec.pdf"
+    with fitz.open() as doc:
+        p1 = doc.new_page(width=595, height=842)
+        p1.insert_text((72, 100), "MiscItem   5.2713")
+        doc.save(other_pdf)
+
+    # Only other_spec.pdf has an auto library JSON; sample_p107_pdf has no library JSON yet
+    other_lib = build_library_draft(other_pdf)
+    corpus = PdfCorpusIndex([other_pdf, sample_p107_pdf], libraries={other_pdf.name: other_lib})
+
+    cell = SheetInputCell(
+        item_id="#1",
+        sheet_name="Sheet1",
+        cell_ref="B2",
+        row_label="Co-60",
+        col_label="半減期",
+        unit="y",
+        raw_value=5.2713,
+        numeric_value=5.2713,
+    )
+    cands = corpus.find_candidates_for_cell(cell)
+    assert cands
+    assert cands[0].pdf_name == sample_p107_pdf.name
+    assert cands[0].anchor_text == "Co-60"

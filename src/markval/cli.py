@@ -1,4 +1,4 @@
-"""Command-line interface for markval (works standalone with OpenAI-compatible API OR as deterministic tools for Pi/OpenCode SKILL)."""
+"""Command-line interface for markval"""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from .library import (
     load_all_libraries,
     load_library_doc,
     save_library_doc,
-    search_libraries_for_cell,
 )
 from .local_llm import (
     DEFAULT_BASE_URL,
@@ -31,10 +30,7 @@ from .local_llm import (
 from .models import (
     ColorGroup,
     EvidenceRow,
-    PdfCandidate,
     SheetInputCell,
-    SourceLibraryDoc,
-    dedupe_candidates,
 )
 from .pdf_search import PdfCorpusIndex
 from .progress import configure_logging, log_step, progress_task
@@ -47,6 +43,7 @@ from .studio_server import run_studio_server
 from .systemone import (
     DEFAULT_SYSTEMONE_BASE_URL,
     DEFAULT_SYSTEMONE_MODEL,
+    SystemOneFilter,
     match_cells_with_systemone,
 )
 from .yomitoku_ocr import DEFAULT_OCR_CONCURRENCY, YomitokuOcrClient
@@ -205,25 +202,6 @@ def _extract_target_cells(
     return inspect_workbook(xlsx, fill_colors=fill_colors)
 
 
-def _load_relevant_libraries(pdfs: list[str], lib_dir: str | Path) -> dict[str, SourceLibraryDoc]:
-    all_libs = load_all_libraries(lib_dir)
-    if not all_libs:
-        return {}
-    wanted = {Path(p).name for p in pdfs}
-    return {k: v for k, v in all_libs.items() if k in wanted}
-
-
-def _find_combined_candidates(
-    cell: SheetInputCell,
-    index: PdfCorpusIndex,
-    libs: dict[str, SourceLibraryDoc],
-    top_k: int,
-) -> list[PdfCandidate]:
-    lib_cands = search_libraries_for_cell(cell, libs, max_results=top_k) if libs else []
-    raw_cands = index.find_candidates_for_cell(cell, max_results=top_k)
-    return dedupe_candidates([*lib_cands, *raw_cands], top_k)
-
-
 def _resolve_source_pdfs(rows: list[EvidenceRow], explicit_pdfs: list[str], search_dir: Path) -> list[Path]:
     found: list[Path] = [Path(p).resolve() for p in explicit_pdfs]
     known_names = {p.name for p in found}
@@ -311,13 +289,13 @@ def candidates(
         ocr_cache_dir=ocr_cache_dir,
     )
     log_step(f"Indexing {len(pdfs)} PDF(s)...")
-    index = PdfCorpusIndex(list(pdfs), ocr_client=ocr_client, enable_ocr=ocr)
-    libs = _load_relevant_libraries(pdfs, lib_dir)
+    libs = load_all_libraries(lib_dir)
+    index = PdfCorpusIndex(list(pdfs), libraries=libs, ocr_client=ocr_client, enable_ocr=ocr)
     log_step(f"Searching candidates for {len(cells)} cell(s)...")
     payload = []
     with progress_task("Searching candidates", total=len(cells)) as task:
         for cell in cells:
-            cands = _find_combined_candidates(cell, index, libs, max(top_k, 1))
+            cands = index.find_candidates_for_cell(cell, max_results=max(top_k, 1))
             if json_out:
                 payload.append({"cell": cell.model_dump(), "candidates": [c.model_dump() for c in cands]})
             else:
@@ -408,14 +386,14 @@ def write_table(
         ocr_cache_dir=ocr_cache_dir,
     )
     log_step(f"Indexing {len(pdfs)} PDF(s)...")
-    index = PdfCorpusIndex(list(pdfs), ocr_client=ocr_client, enable_ocr=ocr)
-    libs = _load_relevant_libraries(pdfs, lib_dir)
+    libs = load_all_libraries(lib_dir)
+    index = PdfCorpusIndex(list(pdfs), libraries=libs, ocr_client=ocr_client, enable_ocr=ocr)
     log_step(f"Matching {len(cells)} cell(s) deterministically...")
     base_rows: dict[str, EvidenceRow] = {}
     with progress_task("Finding candidates", total=len(cells)) as task:
         for cell in cells:
             base_rows[cell.item_id] = deterministic_fallback_row(
-                cell, _find_combined_candidates(cell, index, libs, 5)
+                cell, index.find_candidates_for_cell(cell, max_results=5)
             )
             task.advance(1)
 
@@ -527,10 +505,10 @@ def match(
         ocr_cache_dir=ocr_cache_dir,
     )
     log_step(f"Indexing {len(pdfs)} PDF(s)...")
-    index = PdfCorpusIndex(list(pdfs), ocr_client=ocr_client, enable_ocr=ocr)
-    libs = _load_relevant_libraries(pdfs, lib_dir)
+    libs = load_all_libraries(lib_dir)
+    index = PdfCorpusIndex(list(pdfs), libraries=libs, ocr_client=ocr_client, enable_ocr=ocr)
     log_step(f"Searching candidates for {len(cells)} cell(s)...")
-    pairs = [(cell, _find_combined_candidates(cell, index, libs, top_k)) for cell in cells]
+    pairs = [(cell, index.find_candidates_for_cell(cell, max_results=top_k)) for cell in cells]
     log_step(f"Matching {len(pairs)} cell(s) with System One ({systemone_model})...")
     rows = match_cells_with_systemone(
         pairs,
@@ -730,6 +708,17 @@ def build_library(
         ocr_concurrency=ocr_concurrency,
         ocr_cache_dir=ocr_cache_dir,
     )
+    s1_filter = (
+        SystemOneFilter(
+            model=systemone_model.strip(),
+            base_url=systemone_base_url,
+            api_key=systemone_api_key,
+            threshold=threshold,
+            concurrency=concurrency,
+        )
+        if systemone_model.strip()
+        else None
+    )
     for idx, pdf in enumerate(pdfs, start=1):
         pdf_path = Path(pdf).resolve()
         if not pdf_path.exists():
@@ -737,37 +726,32 @@ def build_library(
             raise typer.Exit(code=1)
 
         log_step(f"[{idx}/{len(pdfs)}] Processing {pdf_path.name}...")
-        existing = None if rebuild else load_library_doc(pdf_path, lib_dir=lib_dir, auto_create=False)
+        existing = None if rebuild else load_library_doc(pdf_path, lib_dir=lib_dir)
         if existing is not None:
             before_count = len(existing.records)
+            index = (
+                PdfCorpusIndex([pdf_path], ocr_client=ocr_client, enable_ocr=ocr)
+                if s1_filter is not None and any(not r.verified and r.origin == "auto" for r in existing.records)
+                else None
+            )
             log_step(f"Filtering {before_count} existing records with {systemone_model}...")
             doc = filter_library_doc(
                 existing,
+                systemone_filter=s1_filter,
+                index=index,
                 pdf_path=pdf_path,
-                systemone_model=systemone_model,
-                systemone_base_url=systemone_base_url,
-                systemone_api_key=systemone_api_key,
-                systemone_threshold=threshold,
-                systemone_concurrency=concurrency,
-                ocr_client=ocr_client,
-                enable_ocr=ocr,
             )
             mode = "filtered"
         else:
+            index = PdfCorpusIndex([pdf_path], ocr_client=ocr_client, enable_ocr=ocr)
             log_step(f"Extracting draft records from {pdf_path.name}...")
-            raw_doc = build_library_draft(pdf_path, ocr_client=ocr_client, enable_ocr=ocr)
+            raw_doc = build_library_draft(pdf_path, index=index)
             before_count = len(raw_doc.records)
             log_step(f"Filtering {before_count} draft records with {systemone_model}...")
             doc = filter_library_doc(
                 raw_doc,
-                pdf_path=pdf_path,
-                systemone_model=systemone_model,
-                systemone_base_url=systemone_base_url,
-                systemone_api_key=systemone_api_key,
-                systemone_threshold=threshold,
-                systemone_concurrency=concurrency,
-                ocr_client=ocr_client,
-                enable_ocr=ocr,
+                systemone_filter=s1_filter,
+                index=index,
             )
             mode = "rebuilt"
 

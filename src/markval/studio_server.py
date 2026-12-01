@@ -21,8 +21,17 @@ from .library import (
 )
 from .local_llm import DEFAULT_BASE_URL, DEFAULT_MODEL, suggest_curated_record_with_llm
 from .models import SourceLibraryDoc
-from .pdf_search import extract_page_lines
-from .systemone import DEFAULT_SYSTEMONE_BASE_URL, DEFAULT_SYSTEMONE_MODEL
+from .pdf_search import (
+    PdfCorpusIndex,
+    detect_line_anchor,
+    extract_page_lines,
+    rect_to_bbox,
+)
+from .systemone import (
+    DEFAULT_SYSTEMONE_BASE_URL,
+    DEFAULT_SYSTEMONE_MODEL,
+    SystemOneFilter,
+)
 from .text_utils import canonical_nuclide, normalize_text, parse_pdf_number
 from .yomitoku_ocr import YomitokuOcrClient
 
@@ -123,31 +132,21 @@ class StudioState:
 
     def load_doc(self, pdf_name: str, rebuild: bool = False) -> dict:
         pdf_path = self._get_pdf_path(pdf_name)
-        if rebuild:
-            doc = build_library_draft(
-                pdf_path,
-                systemone_model=self.systemone_model or None,
-                systemone_base_url=self.systemone_base_url,
-                systemone_api_key=self.systemone_api_key,
-                systemone_threshold=self.systemone_threshold,
-                ocr_client=self.ocr_client,
-                enable_ocr=self.enable_ocr,
+        doc = None if rebuild else load_library_doc(pdf_path, self.lib_dir)
+        if doc is None:
+            index = PdfCorpusIndex([pdf_path], ocr_client=self.ocr_client, enable_ocr=self.enable_ocr)
+            s1_filter = (
+                SystemOneFilter(
+                    model=self.systemone_model.strip(),
+                    base_url=self.systemone_base_url,
+                    api_key=self.systemone_api_key,
+                    threshold=self.systemone_threshold,
+                )
+                if self.systemone_model.strip()
+                else None
             )
+            doc = build_library_draft(pdf_path, index=index, systemone_filter=s1_filter)
             save_library_doc(doc, self.lib_dir)
-        else:
-            loaded = load_library_doc(
-                pdf_path,
-                self.lib_dir,
-                auto_create=True,
-                systemone_model=self.systemone_model or None,
-                systemone_base_url=self.systemone_base_url,
-                systemone_api_key=self.systemone_api_key,
-                systemone_threshold=self.systemone_threshold,
-                ocr_client=self.ocr_client,
-                enable_ocr=self.enable_ocr,
-            )
-            assert loaded is not None
-            doc = loaded
 
         with fitz.open(pdf_path) as pdf_doc:
             page_sizes = [[round(p.rect.width, 2), round(p.rect.height, 2)] for p in pdf_doc]
@@ -259,40 +258,8 @@ class StudioState:
         nearby_lines_text = "\n".join(line_texts[max(0, best_idx - 2) : min(len(lines), best_idx + 3)])
         header_lines_text = "\n".join(line_texts[:8])
 
-        # Detect row anchor & its bbox from same line or up to 3 lines above
-        det_anchor = ""
-        det_raw_anchor = ""
-        det_anchor_bbox: list[float] | None = None
-        for idx in range(best_idx, max(-1, best_idx - 4), -1):
-            if not (0 <= idx < len(lines)):
-                continue
-            for ws in lines[idx].words[:3]:
-                nuc = canonical_nuclide(ws.norm)
-                if nuc is not None:
-                    det_anchor = nuc
-                    det_raw_anchor = ws.norm
-                    det_anchor_bbox = [
-                        round(ws.rect.x0, 2),
-                        round(ws.rect.y0, 2),
-                        round(ws.rect.x1, 2),
-                        round(ws.rect.y1, 2),
-                    ]
-                    break
-            if det_anchor:
-                break
-
-        if not det_anchor and lines and best_idx < len(lines):
-            for ws in lines[best_idx].words[:2]:
-                if ws.num is None and len(ws.norm) >= 2:
-                    det_anchor = ws.norm
-                    det_raw_anchor = ws.norm
-                    det_anchor_bbox = [
-                        round(ws.rect.x0, 2),
-                        round(ws.rect.y0, 2),
-                        round(ws.rect.x1, 2),
-                        round(ws.rect.y1, 2),
-                    ]
-                    break
+        det_anchor, det_raw_anchor, det_anchor_rect = detect_line_anchor(lines, best_idx)
+        det_anchor_bbox = rect_to_bbox(det_anchor_rect)
 
         if use_llm:
             suggestion = suggest_curated_record_with_llm(

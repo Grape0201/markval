@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pymupdf as fitz
 
-from .models import PdfCandidate, SheetInputCell, dedupe_candidates
+from .models import (
+    CuratedRecord,
+    PdfCandidate,
+    SheetInputCell,
+    SourceLibraryDoc,
+    dedupe_candidates,
+)
 from .progress import progress_task
 from .text_utils import (
     BASE_NUMERIC_SCALES,
@@ -28,13 +35,9 @@ __all__ = [
     "LineEntry",
     "PdfCorpusIndex",
     "WordSpan",
-    "canonical_nuclide",
-    "extract_anchors_from_label",
+    "detect_line_anchor",
     "extract_page_lines",
     "locate_evidence_rect",
-    "normalize_compact",
-    "normalize_text",
-    "parse_pdf_number",
     "rect_to_bbox",
 ]
 
@@ -188,13 +191,71 @@ def rect_to_bbox(rect: fitz.Rect | None) -> list[float] | None:
     return [round(rect.x0, 2), round(rect.y0, 2), round(rect.x1, 2), round(rect.y1, 2)]
 
 
+def detect_line_anchor(
+    lines: Sequence[LineEntry],
+    line_idx: int,
+    *,
+    row_num_count: int = 0,
+    exclude_rect: fitz.Rect | None = None,
+) -> tuple[str, str, fitz.Rect | None]:
+    """Infer (anchor_text, raw_anchor, anchor_rect) for a line, looking up to 3 lines above when needed."""
+    if not (0 <= line_idx < len(lines)):
+        return "", "", None
+    line = lines[line_idx]
+    if not line.words:
+        return "", "", None
+
+    for w in line.words[:3]:
+        if exclude_rect is not None and w.rect == exclude_rect:
+            continue
+        nuc = canonical_nuclide(w.norm)
+        if nuc is not None:
+            return nuc, w.norm, w.rect
+
+    for w in line.words[:2]:
+        if exclude_rect is not None and w.rect == exclude_rect:
+            continue
+        if w.num is not None:
+            break
+        if len(w.norm) >= 2:
+            return w.norm, w.norm, w.rect
+
+    w0 = line.words[0]
+    if (exclude_rect is None or w0.rect != exclude_rect) and w0.num is not None and row_num_count >= 2:
+        return w0.norm, w0.norm, w0.rect
+
+    for prev_idx in range(line_idx - 1, max(-1, line_idx - 4), -1):
+        prev = lines[prev_idx]
+        if not prev.words:
+            continue
+        for w in prev.words[:3]:
+            nuc = canonical_nuclide(w.norm)
+            if nuc is not None:
+                return nuc, w.norm, w.rect
+        pw0 = prev.words[0]
+        if pw0.num is None and len(pw0.norm) >= 2:
+            return pw0.norm, pw0.norm, pw0.rect
+
+    return "", "", None
+
+
+def _scales_for_unit_text(u_raw: str) -> list[tuple[float, str]]:
+    scales = list(BASE_NUMERIC_SCALES)
+    if re.search(r"(?:^|[^A-Za-z])(?:M|mega)[A-Za-z]", u_raw) or "百万" in u_raw:
+        scales.extend([(1e-6, "base→M"), (1e6, "M→base")])
+    if re.search(r"(?:^|[^A-Za-z])(?:G|giga)[A-Za-z]", u_raw) or "十億" in u_raw:
+        scales.extend([(1e-9, "base→G"), (1e9, "G→base")])
+    return scales
+
+
 class PdfCorpusIndex:
-    """Fast in-memory index across one or more reference PDFs."""
+    """Fast in-memory index across one or more reference PDFs and optional curated libraries."""
 
     def __init__(
         self,
-        pdf_paths: list[str | Path],
+        pdf_paths: Sequence[str | Path],
         *,
+        libraries: Mapping[str, SourceLibraryDoc] | None = None,
         ocr_client: YomitokuOcrClient | None = None,
         enable_ocr: bool = True,
     ) -> None:
@@ -209,6 +270,12 @@ class PdfCorpusIndex:
             pages, meta = self._index_pdf(path)
             self.pages_by_pdf[path.name] = pages
             self.doc_meta_by_pdf[path.name] = meta
+        if libraries:
+            self.libraries: dict[str, SourceLibraryDoc] = {
+                k: v for k, v in libraries.items() if not self.path_by_name or k in self.path_by_name
+            }
+        else:
+            self.libraries = {}
 
     def _index_pdf(self, path: Path) -> tuple[list[IndexedPage], str]:
         indexed: list[IndexedPage] = []
@@ -478,11 +545,13 @@ class PdfCorpusIndex:
             inferred_anchor = matched_anchor
             anchor_rect = matched_anchor_rect
             if not inferred_anchor:
-                for w0 in pg.lines[ws.line_idx].words[:3]:
-                    if w0.num is None and len(w0.norm) >= 2:
-                        inferred_anchor = w0.norm
-                        anchor_rect = w0.rect
-                        break
+                row_num_cnt = sum(1 for s in pg.num_spans if s.line_idx == ws.line_idx)
+                inferred_anchor, _, anchor_rect = detect_line_anchor(
+                    pg.lines,
+                    ws.line_idx,
+                    row_num_count=row_num_cnt,
+                    exclude_rect=ws.rect,
+                )
                 if not inferred_anchor and pg.lines[ws.line_idx].words:
                     w_first = pg.lines[ws.line_idx].words[0]
                     if w_first.rect != ws.rect:
@@ -571,9 +640,251 @@ class PdfCorpusIndex:
             )
         return scored
 
+    def extract_draft_records(self, pdf_name: str) -> list[CuratedRecord]:
+        """Extract mechanical draft CuratedRecords across all indexed pages of a PDF."""
+        pages = self.pages_by_pdf.get(pdf_name, [])
+        records: list[CuratedRecord] = []
+        for pg in pages:
+            for l_idx, line in enumerate(pg.lines):
+                if not line.words:
+                    continue
+                row_spans = [ws for ws in pg.num_spans if ws.line_idx == l_idx]
+                if not row_spans:
+                    continue
+                row_anchor, raw_anchor, anchor_rect = detect_line_anchor(
+                    pg.lines,
+                    l_idx,
+                    row_num_count=len(row_spans),
+                )
+                for ws in row_spans:
+                    if anchor_rect is not None and ws.rect == anchor_rect:
+                        continue
+                    records.append(
+                        CuratedRecord(
+                            id=f"rec_{len(records) + 1:05d}",
+                            pdf_page=pg.pdf_page,
+                            doc_page=pg.doc_page,
+                            section=pg.section_hint,
+                            anchor_text=row_anchor,
+                            raw_anchor=raw_anchor,
+                            source_token=ws.norm,
+                            numeric_value=ws.num,
+                            anchor_bbox=rect_to_bbox(anchor_rect),
+                            value_bbox=rect_to_bbox(ws.rect),
+                            origin="auto",
+                            verified=False,
+                        )
+                    )
+        return records
+
+    def resolve_record_line_context(
+        self,
+        pdf_name: str,
+        rec: CuratedRecord,
+    ) -> tuple[tuple[int, int], str, str, str, str] | None:
+        """Match a CuratedRecord's value_bbox back to its indexed page line and surrounding text."""
+        pages = self.pages_by_pdf.get(pdf_name, [])
+        pg = pages[rec.pdf_page - 1] if 1 <= rec.pdf_page <= len(pages) else None
+        if pg is None or pg.pdf_page != rec.pdf_page:
+            pg = next((p for p in pages if p.pdf_page == rec.pdf_page), None)
+        if pg is None or not rec.value_bbox or len(rec.value_bbox) != 4:
+            return None
+
+        y0 = rec.value_bbox[1]
+        best: tuple[float, int, LineEntry] | None = None
+        for idx, line in enumerate(pg.lines):
+            dist = abs(line.y0 - y0)
+            if dist <= 6.0 and (best is None or dist < best[0]):
+                best = (dist, idx, line)
+        if best is None:
+            return None
+
+        l_idx, line = best[1], best[2]
+        prev_txt = pg.lines[l_idx - 1].text if l_idx > 0 else ""
+        next_txt = pg.lines[l_idx + 1].text if l_idx + 1 < len(pg.lines) else ""
+        sec_hint = rec.section or pg.section_hint
+        return (rec.pdf_page, l_idx), prev_txt, line.text, next_txt, sec_hint
+
+    def _score_library_candidates(
+        self,
+        *,
+        cell: SheetInputCell,
+        cell_ctx: str,
+        ctx_cmp: str,
+        u_raw: str,
+        u_cmp: str,
+        anchor_specs: list[tuple[str, str, str | None, float | None]],
+        base_scales: list[tuple[float, str]],
+    ) -> list[tuple[float, PdfCandidate]]:
+        if not self.libraries:
+            return []
+
+        anchor_nucs = {a_nuc for _, _, a_nuc, _ in anchor_specs if a_nuc is not None}
+        anchor_cmps = {a_cmp for _, a_cmp, _, _ in anchor_specs if a_cmp}
+        anchor_nums = [a_num for _, _, _, a_num in anchor_specs if a_num is not None]
+        has_anchors = bool(anchor_specs)
+        target_num = cell.numeric_value
+
+        scored: list[tuple[float, PdfCandidate]] = []
+        for pdf_name, doc in self.libraries.items():
+            pdf_path = (
+                str(self.path_by_name[pdf_name])
+                if pdf_name in self.path_by_name
+                else (doc.pdf_path or str(Path(pdf_name).resolve()))
+            )
+            pages = self.pages_by_pdf.get(pdf_name, [])
+            stem_cmp = normalize_compact(Path(pdf_name).stem)
+            cat_cmp = normalize_compact(doc.category)
+            cat_bonus = 20.0 if len(cat_cmp) >= 3 and cat_cmp != stem_cmp and cat_cmp in ctx_cmp else 0.0
+
+            col_x_by_page: dict[int, float | None] = {}
+            src_bonus_by_page: dict[int, float] = {}
+
+            for rec in doc.records:
+                pg = pages[rec.pdf_page - 1] if 1 <= rec.pdf_page <= len(pages) else None
+                if pg is not None and pg.pdf_page != rec.pdf_page:
+                    pg = next((p for p in pages if p.pdf_page == rec.pdf_page), None)
+
+                rec_nuc = canonical_nuclide(rec.anchor_text) or canonical_nuclide(rec.raw_anchor)
+                rec_anc_cmp = normalize_compact(rec.anchor_text)
+                rec_raw_cmp = normalize_compact(rec.raw_anchor)
+                rec_anc_num = parse_pdf_number(rec.anchor_text) if rec_nuc is None and rec.anchor_text else None
+                anchor_hit = bool(
+                    (rec_nuc and rec_nuc in anchor_nucs)
+                    or (rec_anc_cmp and rec_anc_cmp in anchor_cmps)
+                    or (rec_raw_cmp and rec_raw_cmp in anchor_cmps)
+                    or (
+                        rec_anc_num is not None
+                        and any(abs(rec_anc_num - an) <= max(abs(an) * 1e-6, 1e-12) for an in anchor_nums)
+                    )
+                )
+
+                scales = _scales_for_unit_text(f"{u_raw} {rec.unit}") if rec.unit else base_scales
+                matched = (
+                    match_numeric_with_scales(rec.numeric_value, target_num, scales=scales)
+                    if target_num is not None and rec.numeric_value is not None
+                    else None
+                )
+                best_rel, scale_tag = matched if matched is not None else (None, "")
+
+                if not anchor_hit and best_rel is None:
+                    continue
+                if not anchor_hit and has_anchors and rec.numeric_value in COMMON_UNANCHORED_NUMBERS:
+                    continue
+                if (
+                    best_rel is None
+                    and target_num is not None
+                    and pg is not None
+                    and not rec.verified
+                    and rec.origin == "auto"
+                    and not rec.quantity
+                    and not rec.notes
+                ):
+                    continue
+
+                if pg is not None:
+                    if pg.pdf_page not in src_bonus_by_page:
+                        src_bonus_by_page[pg.pdf_page] = self._source_alignment_bonus(
+                            cell_ctx, cell.unit, pdf_name, pg
+                        )
+                        col_x_by_page[pg.pdf_page] = self._find_column_x(pg, cell)
+                    src_bonus = src_bonus_by_page[pg.pdf_page] + cat_bonus
+                    col_x = col_x_by_page[pg.pdf_page]
+                else:
+                    src_bonus = (60.0 if len(stem_cmp) >= 3 and stem_cmp in ctx_cmp else 0.0) + cat_bonus
+                    sec_hits = sum(
+                        1
+                        for tok in dict.fromkeys(_META_TOKEN_RE.findall(rec.section))
+                        if len(normalize_compact(tok)) >= 2 and normalize_compact(tok) in ctx_cmp
+                    )
+                    if sec_hits:
+                        src_bonus += min(sec_hits * 18.0, 45.0)
+                    col_x = None
+
+                sec_str = rec.section or (pg.section_hint if pg is not None else "")
+                is_table = any(k in sec_str for k in ("表", "別表", "付表", "Table"))
+
+                if best_rel is not None:
+                    is_exact = best_rel <= 1e-4
+                    score = (125.0 if is_exact else 100.0) - best_rel * 500.0 + src_bonus
+                    if anchor_hit:
+                        score += 200.0
+                    if scale_tag:
+                        score -= 25.0
+                    if is_table:
+                        score += 10.0
+                    if (
+                        col_x is not None
+                        and rec.value_bbox
+                        and len(rec.value_bbox) == 4
+                        and abs((rec.value_bbox[0] + rec.value_bbox[2]) * 0.5 - col_x) <= 32.0
+                    ):
+                        score += 24.0
+                    kind = ("anchor+" if anchor_hit else "") + ("exact_num" if is_exact else "approx_num")
+                    if scale_tag:
+                        kind = f"{kind}({scale_tag})"
+                else:
+                    kind = "curated_anchor_row"
+                    score = 140.0 + (15.0 if is_table else 0.0) + src_bonus
+
+                # Curation priority bonuses on top of the unified baseline
+                score += 10.0
+                if rec.verified:
+                    score += 45.0
+                if rec.origin != "auto":
+                    score += 15.0
+                if rec.quantity and normalize_compact(rec.quantity) in ctx_cmp:
+                    score += 35.0
+                if rec.unit and normalize_compact(rec.unit) in u_cmp:
+                    score += 20.0
+                if rec.notes:
+                    score += 10.0
+
+                anc_disp = rec.anchor_text or rec.raw_anchor
+                val_disp = f"{rec.source_token} {rec.unit}".strip()
+                parts = [
+                    f"[{anc_disp}]" if anc_disp else "",
+                    f"{rec.quantity}: {val_disp}" if rec.quantity else val_disp,
+                ]
+                if not rec.quantity and not rec.notes and pg is not None:
+                    line_ctx = self.resolve_record_line_context(pdf_name, rec)
+                    if line_ctx is not None:
+                        _, prev_t, target_t, next_t, _ = line_ctx
+                        row_ctx = " / ".join(normalize_text(t) for t in (prev_t, target_t, next_t) if t)
+                        if row_ctx:
+                            parts.append(row_ctx)
+                if rec.verified:
+                    parts.append("[確定済み]")
+                if rec.notes:
+                    parts.append(f"[備考: {rec.notes}]")
+
+                scored.append(
+                    (
+                        score,
+                        PdfCandidate(
+                            cand_id="",
+                            pdf_name=pdf_name,
+                            pdf_path=pdf_path,
+                            pdf_page=rec.pdf_page,
+                            doc_page=rec.doc_page or (pg.doc_page if pg is not None else ""),
+                            section_hint=sec_str,
+                            anchor_text=anc_disp,
+                            matched_token=rec.source_token,
+                            line_snippet=" | ".join(p for p in parts if p)[:280],
+                            numeric_value=rec.numeric_value,
+                            match_kind=kind,
+                            rel_error=round(best_rel, 6) if best_rel is not None else None,
+                            anchor_bbox=rec.anchor_bbox,
+                            value_bbox=rec.value_bbox,
+                        ),
+                    )
+                )
+        return scored
+
     def find_candidates_for_cell(self, cell: SheetInputCell, max_results: int = 6) -> list[PdfCandidate]:
-        """Combine anchor lookup + numeric reverse lookup across one or more reference PDFs."""
+        """Combine curated library lookup + anchor/numeric reverse lookup across reference PDFs."""
         cell_ctx = f"{cell.row_label} {cell.col_label} {cell.context_note}"
+        ctx_cmp = normalize_compact(cell_ctx)
         anchor_src = cell.row_label.strip() or cell.col_label.strip()
         anchors = extract_anchors_from_label(anchor_src)
         anchor_specs = [
@@ -582,13 +893,18 @@ class PdfCorpusIndex:
         ]
 
         u_raw = f"{cell.unit} {cell.col_label}"
-        scales = list(BASE_NUMERIC_SCALES)
-        if re.search(r"(?:^|[^A-Za-z])(?:M|mega)[A-Za-z]", u_raw) or "百万" in u_raw:
-            scales.extend([(1e-6, "base→M"), (1e6, "M→base")])
-        if re.search(r"(?:^|[^A-Za-z])(?:G|giga)[A-Za-z]", u_raw) or "十億" in u_raw:
-            scales.extend([(1e-9, "base→G"), (1e9, "G→base")])
+        u_cmp = normalize_compact(u_raw)
+        scales = _scales_for_unit_text(u_raw)
 
-        scored: list[tuple[float, PdfCandidate]] = []
+        scored: list[tuple[float, PdfCandidate]] = self._score_library_candidates(
+            cell=cell,
+            cell_ctx=cell_ctx,
+            ctx_cmp=ctx_cmp,
+            u_raw=u_raw,
+            u_cmp=u_cmp,
+            anchor_specs=anchor_specs,
+            base_scales=scales,
+        )
         seen_keys: set[tuple[str, int, int, str]] = set()
 
         for pdf_name, pages in self.pages_by_pdf.items():

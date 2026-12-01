@@ -9,6 +9,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from .text_utils import canonical_nuclide, normalize_compact
+
 MatchStatus = Literal["OK", "WARN", "NG", "UNRESOLVED"]
 
 _VALID_STATUSES: dict[str, MatchStatus] = {
@@ -74,12 +76,21 @@ def format_bbox(bbox: Sequence[float] | None) -> str:
 def dedupe_candidates(candidates: Sequence[PdfCandidate], max_results: int) -> list[PdfCandidate]:
     """Deduplicate PDF candidates preserving order and assign sequential C1..Cn IDs."""
     out: list[PdfCandidate] = []
-    seen: set[tuple[str, int, str, str]] = set()
+    seen_tokens: set[tuple[str, int, str, str]] = set()
+    seen_bboxes: set[tuple[str, int, tuple[float, ...]]] = set()
     for cand in candidates:
-        key = (cand.pdf_name, cand.pdf_page, cand.anchor_text, cand.matched_token)
-        if key in seen:
+        anc_key = canonical_nuclide(cand.anchor_text) or normalize_compact(cand.anchor_text)
+        tok_key = (cand.pdf_name, cand.pdf_page, anc_key, cand.matched_token)
+        bbox_key = (
+            (cand.pdf_name, cand.pdf_page, tuple(cand.value_bbox))
+            if cand.value_bbox and cand.match_kind not in ("anchor_row", "curated_anchor_row")
+            else None
+        )
+        if tok_key in seen_tokens or (bbox_key is not None and bbox_key in seen_bboxes):
             continue
-        seen.add(key)
+        seen_tokens.add(tok_key)
+        if bbox_key is not None:
+            seen_bboxes.add(bbox_key)
         out.append(cand.model_copy(update={"cand_id": f"C{len(out) + 1}"}))
         if len(out) >= max_results:
             break
