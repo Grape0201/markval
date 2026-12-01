@@ -64,7 +64,7 @@ uv run markval render examples/sample_multisource_calc.xlsx output_multi/3_evide
 - `markval build-library <pdfs...>`: System One でノイズ行を除去しながら文献 JSON ライブラリ（`library/*.json`）を自動構築・整理
 - `markval render <xlsx> <table> [pdfs...]`: `3_evidence_table.xlsx` をもとにマーカー付き PDF・抜粋 PDF・プレビューを生成
 - `markval studio [pdfs...]`: 文献ごとの JSON ライブラリ（`library/*.json`）をブラウザ UI 上で作成・編集・確定するローカル Web GUI を起動（OpenAI 互換 LLM による項目自動提案／任意で System One によるドラフトノイズ除去に対応）
-- `markval colors <xlsx>` / `--color <色またはセル参照>`: 塗りつぶし色ごとに定数セルをグルーピング・対象絞り込み
+- `markval colors <xlsx>` / `--color <色またはセル参照>`: 塗りつぶし色ごとの定数セル確認と対象 1 色の指定（複数色が存在する場合のみ対話選択）
 - `markval inspect` / `candidates` / `search` / `write-table`: エージェント連携・デバッグ用の決定論的サブコマンド
 
 ## markval studio（文献ライブラリ Web GUI）

@@ -197,7 +197,7 @@ def test_multisource_lookup_and_render(tmp_path: Path, sample_p107_pdf: Path) ->
     ws["C2"].fill = yellow
     wb.save(calc_xlsx)
 
-    cells = inspect_workbook(calc_xlsx, fill_colors=["#FFF2CC"])
+    cells = inspect_workbook(calc_xlsx, fill_color="#FFF2CC")
     assert len(cells) == 2
     ctx_map = {
         "B2": ("Co-60", "半減期", "y"),
@@ -356,7 +356,7 @@ def test_color_grouping_selector_and_llm_context(tmp_path: Path, monkeypatch: py
     assert by_key["#D9E1F2"].count == 1
     assert by_key["none"].count == 1
 
-    selected = inspect_workbook(xlsx_path, fill_colors=["C2"])
+    selected = inspect_workbook(xlsx_path, fill_color="C2")
     assert len(selected) == 1
     assert selected[0].cell_ref == "C2"
     assert selected[0].fill_color == "#FFF2CC"
@@ -1253,7 +1253,6 @@ def test_write_table_override_clears_stale_bbox(
         pdfs=[str(sample_p107_pdf)],
         decisions_json=str(decisions_path),
         out_table=str(out_table),
-        all_colors=True,
     )
     rows = read_evidence_table(out_table)
     assert len(rows) == 1
@@ -1290,3 +1289,81 @@ def test_unified_scoring_ranks_anchored_raw_pdf_above_unanchored_auto_library(
     assert cands
     assert cands[0].pdf_name == sample_p107_pdf.name
     assert cands[0].anchor_text == "Co-60"
+
+
+def test_cli_single_color_option_and_ambiguous_prompting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    from typer.testing import CliRunner
+
+    import markval.cli as cli_mod
+
+    runner = CliRunner()
+    help_res = runner.invoke(cli_mod.app, ["inspect", "--help"])
+    assert help_res.exit_code == 0
+    assert "--color" in help_res.output
+    assert "--select-color" not in help_res.output
+    assert "--all-colors" not in help_res.output
+
+    # 1. Single color group (unambiguous) -> works without --color even in non-TTY / --json
+    single_xlsx = tmp_path / "single.xlsx"
+    wb1 = openpyxl.Workbook()
+    ws1 = wb1.active
+    assert ws1 is not None
+    yellow = PatternFill(fill_type="solid", start_color="FFF2CC", end_color="FFF2CC")
+    ws1["A1"] = 10.0
+    ws1["A1"].fill = yellow
+    wb1.save(single_xlsx)
+
+    res_single = runner.invoke(cli_mod.app, ["inspect", str(single_xlsx), "--json"])
+    assert res_single.exit_code == 0
+    parsed_single = json.loads(res_single.output)
+    assert [c["cell_ref"] for c in parsed_single] == ["A1"]
+
+    # 2. Multiple color groups (ambiguous)
+    multi_xlsx = tmp_path / "multi.xlsx"
+    wb2 = openpyxl.Workbook()
+    ws2 = wb2.active
+    assert ws2 is not None
+    blue = PatternFill(fill_type="solid", start_color="D9E1F2", end_color="D9E1F2")
+    ws2["A1"] = 1.0
+    ws2["A1"].fill = yellow
+    ws2["A2"] = 2.0
+    ws2["A2"].fill = blue
+    wb2.save(multi_xlsx)
+
+    # Explicit --color selects only that single color
+    res_explicit = runner.invoke(
+        cli_mod.app, ["inspect", str(multi_xlsx), "--color", "#FFF2CC", "--json"]
+    )
+    assert res_explicit.exit_code == 0
+    parsed_explicit = json.loads(res_explicit.output)
+    assert [c["cell_ref"] for c in parsed_explicit] == ["A1"]
+
+    # Non-TTY / --json without --color errors instead of guessing
+    res_ambig = runner.invoke(cli_mod.app, ["inspect", str(multi_xlsx), "--json"])
+    assert res_ambig.exit_code == 1
+    assert "--color" in res_ambig.output
+
+    # Interactive TTY prompts once and selects a single color
+    monkeypatch.setattr(cli_mod.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli_mod.sys.stdout, "isatty", lambda: True)
+    prompts: list[str] = []
+
+    def fake_input(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return "1"
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    capsys.readouterr()
+    cli_mod.inspect(str(multi_xlsx))
+    tty_out = capsys.readouterr().out
+    assert len(prompts) == 1
+    assert "Extracted 1 data-only numeric cells" in tty_out
+    extracted_section = tty_out.split("Extracted 1 data-only numeric cells", 1)[1]
+    assert "Sheet!A2" in extracted_section
+    assert "Sheet!A1" not in extracted_section

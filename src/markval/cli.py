@@ -55,19 +55,11 @@ app = typer.Typer(
 )
 
 ColorOpt = Annotated[
-    list[str] | None,
+    str | None,
     typer.Option(
         "--color",
-        help="Target fill color key (e.g. '#FFF2CC', 'none') or sample cell ref (e.g. 'C5', 'Sheet1!C5'). Repeatable.",
+        help="Target fill color key (e.g. '#FFF2CC', 'none') or sample cell ref (e.g. 'C5', 'Sheet1!C5').",
     ),
-]
-SelectColorOpt = Annotated[
-    bool,
-    typer.Option("--select-color", help="Interactively choose target fill colors"),
-]
-AllColorsOpt = Annotated[
-    bool,
-    typer.Option("--all-colors", help="Include all data-only numeric cells without prompting"),
 ]
 JsonOpt = Annotated[bool, typer.Option("--json", help="Output as JSON")]
 LibDirOpt = Annotated[
@@ -163,43 +155,52 @@ def _print_color_groups(groups: list[ColorGroup]) -> None:
         print(f"  [{idx}] {g.label:<22} ({g.count} cells)  e.g. {sample_str}")
 
 
-def _select_colors_interactively(groups: list[ColorGroup]) -> list[str] | None:
-    if not groups:
-        return None
+def _select_color_interactively(groups: list[ColorGroup]) -> str:
     _print_color_groups(groups)
-    raw = input("対象とする色の番号をカンマ区切りで入力 (例: 1,2 / 空Enterで全色): ").strip()
-    if not raw or raw.lower() == "all":
-        return None
-    selected: list[str] = []
-    for part in raw.split(","):
-        part = part.strip()
-        if not part:
+    while True:
+        try:
+            raw = input(
+                f"対象とする色の番号（1-{len(groups)}）または色キー/セル参照を1つ入力: "
+            ).strip()
+        except (EOFError, KeyboardInterrupt) as exc:
+            typer.echo("\nAborted color selection.", err=True)
+            raise typer.Exit(code=1) from exc
+        if not raw:
+            print(f"1〜{len(groups)} の番号、または色キー/セル参照を1つ入力してください。")
             continue
-        if part.isdigit():
-            i = int(part) - 1
-            if 0 <= i < len(groups):
-                selected.append(groups[i].color_key)
-        else:
-            selected.append(part)
-    return selected or None
+        if raw.isdigit():
+            idx = int(raw) - 1
+            if 0 <= idx < len(groups):
+                return groups[idx].color_key
+            print(f"1〜{len(groups)} の範囲で番号を指定してください。")
+            continue
+        return raw
 
 
 def _extract_target_cells(
     xlsx: str,
     *,
-    color: list[str] | None = None,
-    select_color: bool = False,
-    all_colors: bool = False,
+    color: str | None = None,
     json_out: bool = False,
 ) -> list[SheetInputCell]:
-    fill_colors: list[str] | None = color or None
-    if fill_colors is None and not all_colors:
-        is_tty = sys.stdin.isatty() and sys.stdout.isatty()
-        if select_color or (is_tty and not json_out):
-            groups = group_dataonly_cells_by_color(xlsx)
-            if select_color or len(groups) > 1:
-                fill_colors = _select_colors_interactively(groups)
-    return inspect_workbook(xlsx, fill_colors=fill_colors)
+    chosen = color.strip() if color else ""
+    if chosen:
+        return inspect_workbook(xlsx, fill_color=chosen)
+
+    groups = group_dataonly_cells_by_color(xlsx)
+    if len(groups) <= 1:
+        return inspect_workbook(xlsx)
+
+    if sys.stdin.isatty() and sys.stdout.isatty() and not json_out:
+        return inspect_workbook(xlsx, fill_color=_select_color_interactively(groups))
+
+    available = ", ".join(f"{g.color_key} ({g.count})" for g in groups)
+    typer.echo(
+        f"Error: Multiple fill colors found in {xlsx} ({available}). "
+        "Specify a single color with --color (e.g. --color '#FFF2CC' or --color C5).",
+        err=True,
+    )
+    raise typer.Exit(code=1)
 
 
 def _resolve_source_pdfs(rows: list[EvidenceRow], explicit_pdfs: list[str], search_dir: Path) -> list[Path]:
@@ -233,16 +234,12 @@ def colors(
 def inspect(
     xlsx: Annotated[str, typer.Argument()],
     color: ColorOpt = None,
-    select_color: SelectColorOpt = False,
-    all_colors: AllColorsOpt = False,
     json_out: JsonOpt = False,
 ) -> None:
     """Extract data-only numeric cells from .xlsx."""
     cells = _extract_target_cells(
         xlsx,
         color=color,
-        select_color=select_color,
-        all_colors=all_colors,
         json_out=json_out,
     )
     if json_out:
@@ -261,8 +258,6 @@ def candidates(
     top_k: Annotated[int, typer.Option("--top-k")] = 5,
     lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
     color: ColorOpt = None,
-    select_color: SelectColorOpt = False,
-    all_colors: AllColorsOpt = False,
     ocr: OcrOpt = True,
     ocr_base_url: OcrBaseUrlOpt = None,
     ocr_api_key: OcrApiKeyOpt = None,
@@ -276,8 +271,6 @@ def candidates(
     cells = _extract_target_cells(
         xlsx,
         color=color,
-        select_color=select_color,
-        all_colors=all_colors,
         json_out=json_out,
     )
     ocr_client = _build_ocr_client(
@@ -360,8 +353,6 @@ def write_table(
     out_table: Annotated[str, typer.Option("-o", "--out-table")] = "output/3_evidence_table.xlsx",
     lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
     color: ColorOpt = None,
-    select_color: SelectColorOpt = False,
-    all_colors: AllColorsOpt = False,
     ocr: OcrOpt = True,
     ocr_base_url: OcrBaseUrlOpt = None,
     ocr_api_key: OcrApiKeyOpt = None,
@@ -374,8 +365,6 @@ def write_table(
     cells = _extract_target_cells(
         xlsx,
         color=color,
-        select_color=select_color,
-        all_colors=all_colors,
     )
     ocr_client = _build_ocr_client(
         ocr=ocr,
@@ -463,8 +452,6 @@ def match(
     top_k: Annotated[int, typer.Option("--top-k")] = 5,
     lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
     color: ColorOpt = None,
-    select_color: SelectColorOpt = False,
-    all_colors: AllColorsOpt = False,
     ocr: OcrOpt = True,
     ocr_base_url: OcrBaseUrlOpt = None,
     ocr_api_key: OcrApiKeyOpt = None,
@@ -483,8 +470,6 @@ def match(
     cells = _extract_target_cells(
         xlsx,
         color=color,
-        select_color=select_color,
-        all_colors=all_colors,
     )
     if cells:
         log_step(f"Extracting workbook context for {len(cells)} cell(s) with {model}...")
@@ -606,8 +591,6 @@ def auto(
     top_k: Annotated[int, typer.Option("--top-k")] = 5,
     lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
     color: ColorOpt = None,
-    select_color: SelectColorOpt = False,
-    all_colors: AllColorsOpt = False,
     no_previews: Annotated[bool, typer.Option("--no-previews")] = False,
     ocr: OcrOpt = True,
     ocr_base_url: OcrBaseUrlOpt = None,
@@ -631,8 +614,6 @@ def auto(
         top_k=top_k,
         lib_dir=lib_dir,
         color=color,
-        select_color=select_color,
-        all_colors=all_colors,
         ocr=ocr,
         ocr_base_url=ocr_base_url,
         ocr_api_key=ocr_api_key,

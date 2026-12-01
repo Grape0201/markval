@@ -183,41 +183,24 @@ def _iter_dataonly_numeric_cells(
                 yield sheet_name, r, c, cell, num, color_key, hex_rgb
 
 
-def _resolve_color_selectors_from_wb(
+def _resolve_color_selector(
     wb: openpyxl.Workbook,
     palette: list[str],
-    selectors: list[str],
-) -> set[str]:
-    resolved: set[str] = set()
-    for raw_sel in selectors:
-        sel = raw_sel.strip()
-        if not sel:
-            continue
-        if sel.lower() == "none":
-            resolved.add("none")
-            continue
-        m = _CELL_REF_SELECTOR_RE.match(sel)
-        if m:
-            sname, coord = m.group(1), m.group(2).upper()
-            target_ws = wb[sname] if sname and sname in wb.sheetnames else wb.active
-            if target_ws is not None:
-                key, _ = resolve_fill_color(target_ws[coord], palette)
-                resolved.add(key)
-                continue
-        if re.fullmatch(r"#?[0-9A-Fa-f]{6}", sel):
-            resolved.add(f"#{sel.lstrip('#').upper()}")
-            continue
-        resolved.add(sel)
-    return resolved
-
-
-def resolve_color_selectors(xlsx_path: str | Path, selectors: list[str]) -> set[str]:
-    """Resolve color keys or sample cell references (e.g. '#FFF2CC', 'FFF2CC', 'none', 'C5', 'Sheet1!C5')."""
-    wb = openpyxl.load_workbook(Path(xlsx_path), data_only=False)
-    try:
-        return _resolve_color_selectors_from_wb(wb, _extract_theme_palette(wb), selectors)
-    finally:
-        wb.close()
+    selector: str,
+) -> str:
+    sel = selector.strip()
+    if sel.lower() == "none":
+        return "none"
+    m = _CELL_REF_SELECTOR_RE.match(sel)
+    if m:
+        sname, coord = m.group(1), m.group(2).upper()
+        target_ws = wb[sname] if sname and sname in wb.sheetnames else wb.active
+        if target_ws is not None:
+            key, _ = resolve_fill_color(target_ws[coord], palette)
+            return key
+    if re.fullmatch(r"#?[0-9A-Fa-f]{6}", sel):
+        return f"#{sel.lstrip('#').upper()}"
+    return sel
 
 
 def group_dataonly_cells_by_color(xlsx_path: str | Path) -> list[ColorGroup]:
@@ -254,9 +237,9 @@ def group_dataonly_cells_by_color(xlsx_path: str | Path) -> list[ColorGroup]:
 
 def inspect_workbook(
     xlsx_path: str | Path,
-    fill_colors: list[str] | None = None,
+    fill_color: str | None = None,
 ) -> list[SheetInputCell]:
-    """Extract constant numeric (data-only) cells, optionally filtered by fill color.
+    """Extract constant numeric (data-only) cells, optionally filtered by a single fill color.
 
     Surrounding row/column labels, units, and notes are intentionally left blank
     so that the LLM extracts full context from `dump_workbook_context()`.
@@ -266,13 +249,15 @@ def inspect_workbook(
     wb_val = openpyxl.load_workbook(path, data_only=True)
     try:
         palette = _extract_theme_palette(wb_formula)
-        target_colors = (
-            _resolve_color_selectors_from_wb(wb_formula, palette, fill_colors) if fill_colors else None
+        target_color = (
+            _resolve_color_selector(wb_formula, palette, fill_color)
+            if fill_color and fill_color.strip()
+            else None
         )
 
         results: list[SheetInputCell] = []
         for sheet_name, r, c, cell_f, num, color_key, _hx in _iter_dataonly_numeric_cells(wb_formula, palette):
-            if target_colors is not None and color_key not in target_colors:
+            if target_color is not None and color_key != target_color:
                 continue
             raw_f = cell_f.value
             disp_v = wb_val[sheet_name].cell(r, c).value
