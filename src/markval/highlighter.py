@@ -18,6 +18,7 @@ from openpyxl.styles import PatternFill
 from .models import EvidenceRow, MatchStatus
 from .pdf_search import locate_evidence_rect
 from .progress import progress_task, status_step
+from .yomitoku_ocr import YomitokuOcrClient
 
 # Highlight RGB colors (used with PDF Highlight annotation / Multiply blend)
 _HIGHLIGHT_COLORS: dict[MatchStatus, tuple[float, float, float]] = {
@@ -113,6 +114,14 @@ def _convert_xlsx_to_pdf(xlsx_path: Path, out_dir: Path, soffice_bin: str) -> Pa
     return pdf_out
 
 
+def _probe_has_words(page: fitz.Page, clip: fitz.Rect, word_rects: Sequence[fitz.Rect] | None) -> bool:
+    if page.get_text("words", clip=clip):
+        return True
+    if word_rects:
+        return any(r.intersects(clip) for r in word_rects)
+    return False
+
+
 def _draw_highlight_and_badge(
     page: fitz.Page,
     target_rect: fitz.Rect,
@@ -120,6 +129,7 @@ def _draw_highlight_and_badge(
     status: MatchStatus,
     tooltip: str,
     badge_inside_left_of: fitz.Rect | None = None,
+    word_rects: Sequence[fitz.Rect] | None = None,
 ) -> fitz.Rect:
     """Apply PDF Highlight annotation (Multiply blend) + crisp printable #ID badge."""
     hl_rgb = _HIGHLIGHT_COLORS.get(status, _HIGHLIGHT_COLORS["OK"])
@@ -146,10 +156,10 @@ def _draw_highlight_and_badge(
     else:
         left_probe = fitz.Rect(padded.x0 - bw - 1.4, padded.y0 + 1.0, padded.x0 - 0.6, padded.y1 - 1.0)
         right_probe = fitz.Rect(padded.x1 + 0.8, padded.y0 + 1.0, padded.x1 + bw + 1.8, padded.y1 - 1.0)
-        if left_probe.x0 > 6.0 and not page.get_text("words", clip=left_probe):
+        if left_probe.x0 > 6.0 and not _probe_has_words(page, left_probe, word_rects):
             bx0 = padded.x0 - bw - 1.0
             by0 = padded.y0 + (padded.height - bh) / 2.0
-        elif right_probe.x1 < page.rect.width - 6.0 and not page.get_text("words", clip=right_probe):
+        elif right_probe.x1 < page.rect.width - 6.0 and not _probe_has_words(page, right_probe, word_rects):
             bx0 = padded.x1 + 1.2
             by0 = padded.y0 + (padded.height - bh) / 2.0
         else:
@@ -308,8 +318,12 @@ def render_marked_source_pdfs(
     pdf_lookup: dict[str, Path],
     out_dir: Path,
     preview_dir: Path | None = None,
+    *,
+    ocr_client: YomitokuOcrClient | None = None,
+    enable_ocr: bool = True,
 ) -> tuple[list[Path], list[Path], list[Path], int, dict[str, int], list[str]]:
     """Highlight matched values across all referenced source PDFs + build marked-pages excerpt PDFs."""
+    active_ocr = ocr_client if ocr_client is not None else (YomitokuOcrClient() if enable_ocr else None)
     by_pdf: dict[str, list[EvidenceRow]] = {}
     warnings: list[str] = []
     for erow in rows:
@@ -343,7 +357,13 @@ def render_marked_source_pdfs(
                         task.advance(1)
                         continue
                     page = doc[p_idx]
-                    val_rect, anchor_rect = locate_evidence_rect(page, erow.anchor_text, erow.source_value_text)
+                    val_rect, anchor_rect = locate_evidence_rect(
+                        page,
+                        erow.anchor_text,
+                        erow.source_value_text,
+                        ocr_client=active_ocr,
+                        enable_ocr=enable_ocr,
+                    )
                     if val_rect is None:
                         warnings.append(
                             f"{erow.item_id}: {pdf_name} p.{erow.pdf_page} 上で値 '{erow.source_value_text}' (anchor='{erow.anchor_text}') の座標が見つかりません"
@@ -359,11 +379,22 @@ def render_marked_source_pdfs(
                         sh.finish(color=fg_rgb, width=0.8, dashes="[2 1] 0")
                         sh.commit(overlay=True)
 
+                    word_rects: list[fitz.Rect] | None = None
+                    if not page.get_text("words") and active_ocr is not None and enable_ocr:
+                        word_rects = [w.to_rect() for w in active_ocr.extract_page_words(page)]
+
                     tooltip = (
                         f"{erow.item_id} [{erow.status}] シート {erow.sheet_name}!{erow.cell_ref} "
                         f"({erow.item_label} = {erow.sheet_value})"
                     )
-                    union_r = _draw_highlight_and_badge(page, val_rect, erow.item_id, erow.status, tooltip)
+                    union_r = _draw_highlight_and_badge(
+                        page,
+                        val_rect,
+                        erow.item_id,
+                        erow.status,
+                        tooltip,
+                        word_rects=word_rects,
+                    )
                     if anchor_rect is not None:
                         union_r = union_r | anchor_rect
                     touched_pages.add(p_idx)
@@ -399,6 +430,9 @@ def render_all_deliverables(
     source_pdfs: Sequence[str | Path],
     out_dir: str | Path,
     with_previews: bool = True,
+    *,
+    ocr_client: YomitokuOcrClient | None = None,
+    enable_ocr: bool = True,
 ) -> RenderSummary:
     """Generate Deliverable 1 (marked sheet PDF), Deliverable 2 (marked source PDFs), and crop previews."""
     xlsx_p = Path(xlsx_path).resolve()
@@ -421,7 +455,12 @@ def render_all_deliverables(
     summary.warnings.extend(s_warns)
 
     m_pdfs, ex_pdfs, src_prevs, src_placed, marks_by_out, src_warns = render_marked_source_pdfs(
-        rows, pdf_lookup, out_p, preview_dir=preview_dir
+        rows,
+        pdf_lookup,
+        out_p,
+        preview_dir=preview_dir,
+        ocr_client=ocr_client,
+        enable_ocr=enable_ocr,
     )
     summary.marked_source_pdfs = m_pdfs
     summary.marked_excerpt_pdfs = ex_pdfs

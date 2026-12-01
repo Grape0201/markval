@@ -24,6 +24,7 @@ from .models import SourceLibraryDoc
 from .pdf_search import extract_page_lines
 from .systemone import DEFAULT_SYSTEMONE_BASE_URL, DEFAULT_SYSTEMONE_MODEL
 from .text_utils import canonical_nuclide, normalize_text, parse_pdf_number
+from .yomitoku_ocr import YomitokuOcrClient
 
 
 class _LoadDocRequest(BaseModel):
@@ -58,6 +59,8 @@ class StudioState:
         systemone_model: str = DEFAULT_SYSTEMONE_MODEL,
         systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
         systemone_threshold: float = 0.5,
+        ocr_client: YomitokuOcrClient | None = None,
+        enable_ocr: bool = True,
     ) -> None:
         self.lib_dir = Path(lib_dir).resolve()
         self.lib_dir.mkdir(parents=True, exist_ok=True)
@@ -67,6 +70,8 @@ class StudioState:
         self.systemone_model = systemone_model
         self.systemone_base_url = systemone_base_url
         self.systemone_threshold = systemone_threshold
+        self.enable_ocr = enable_ocr
+        self.ocr_client = ocr_client if ocr_client is not None else (YomitokuOcrClient() if enable_ocr else None)
         self.pdf_by_name: dict[str, Path] = {}
         for p in pdf_paths:
             path = Path(p).resolve()
@@ -122,6 +127,8 @@ class StudioState:
                 systemone_model=self.systemone_model or None,
                 systemone_base_url=self.systemone_base_url,
                 systemone_threshold=self.systemone_threshold,
+                ocr_client=self.ocr_client,
+                enable_ocr=self.enable_ocr,
             )
             save_library_doc(doc, self.lib_dir)
         else:
@@ -132,6 +139,8 @@ class StudioState:
                 systemone_model=self.systemone_model or None,
                 systemone_base_url=self.systemone_base_url,
                 systemone_threshold=self.systemone_threshold,
+                ocr_client=self.ocr_client,
+                enable_ocr=self.enable_ocr,
             )
             assert loaded is not None
             doc = loaded
@@ -174,9 +183,25 @@ class StudioState:
                 raise ValueError(f"Page {pdf_page} out of range")
             page = pdf_doc[pdf_page - 1]
             words = page.get_text("words", clip=rect)
-            words_sorted = sorted(words, key=lambda w: (round(w[1] / 3.5), w[0]))
-            raw_spaced = " ".join(w[4] for w in words_sorted).strip()
-            raw_joined = "".join(w[4] for w in words_sorted).strip()
+            if words:
+                words_sorted = sorted(words, key=lambda w: (round(w[1] / 3.5), w[0]))
+                word_texts = [str(w[4]) for w in words_sorted]
+            else:
+                word_texts = []
+                if not page.get_text("words") and self.enable_ocr and self.ocr_client is not None:
+                    ocr_words = self.ocr_client.extract_page_words(page)
+                    matched = [
+                        w
+                        for w in ocr_words
+                        if rect.contains(fitz.Point((w.x0 + w.x1) * 0.5, (w.y0 + w.y1) * 0.5))
+                    ]
+                    if not matched:
+                        matched = [w for w in ocr_words if w.to_rect().intersects(rect)]
+                    matched.sort(key=lambda w: (round(w.y0 / 3.5), w.x0))
+                    word_texts = [w.text for w in matched]
+
+            raw_spaced = " ".join(word_texts).strip()
+            raw_joined = "".join(word_texts).strip()
             if not raw_spaced:
                 raw_spaced = page.get_textbox(rect).strip()
                 raw_joined = raw_spaced.replace(" ", "")
@@ -187,7 +212,7 @@ class StudioState:
         if num is None:
             num = parse_pdf_number(norm_spaced)
 
-        token = norm_joined if (num is not None and len(words_sorted) > 1) else norm_spaced
+        token = norm_joined if (num is not None and len(word_texts) > 1) else norm_spaced
         nuc = canonical_nuclide(norm_spaced) or canonical_nuclide(norm_joined)
 
         return {
@@ -213,7 +238,11 @@ class StudioState:
         center_y = (y0 + y1) * 0.5
 
         with fitz.open(pdf_path) as pdf_doc:
-            lines = extract_page_lines(pdf_doc[pdf_page - 1])
+            lines = extract_page_lines(
+                pdf_doc[pdf_page - 1],
+                ocr_client=self.ocr_client,
+                enable_ocr=self.enable_ocr,
+            )
 
         line_texts = [normalize_text(ln.text) for ln in lines]
         best_idx = min(
@@ -361,6 +390,8 @@ def run_studio_server(
     systemone_model: str = DEFAULT_SYSTEMONE_MODEL,
     systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
     systemone_threshold: float = 0.5,
+    ocr_client: YomitokuOcrClient | None = None,
+    enable_ocr: bool = True,
 ) -> None:
     state = StudioState(
         pdf_paths=pdf_paths,
@@ -371,6 +402,8 @@ def run_studio_server(
         systemone_model=systemone_model,
         systemone_base_url=systemone_base_url,
         systemone_threshold=systemone_threshold,
+        ocr_client=ocr_client,
+        enable_ocr=enable_ocr,
     )
     url = f"http://{host}:{port}"
     print(f"markval studio running at {url}")

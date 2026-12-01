@@ -688,3 +688,362 @@ def test_systemone_library_draft_and_filter_preserves_verified(tmp_path: Path) -
     assert "rec_human_1" in cleaned_ids
     assert "245" in cleaned_tokens
     assert "2022" not in cleaned_tokens
+
+
+def test_systemone_matcher_choice_and_score_status() -> None:
+    import json
+
+    import httpx
+
+    from markval.models import PdfCandidate
+    from markval.systemone import SystemOneMatcher
+
+    cells = [
+        SheetInputCell(item_id="#1", sheet_name="S1", cell_ref="B2", row_label="SS400", col_label="降伏点", raw_value=245, numeric_value=245.0),
+        SheetInputCell(item_id="#2", sheet_name="S1", cell_ref="B3", row_label="SM490", col_label="降伏点", raw_value=325, numeric_value=325.0),
+        SheetInputCell(item_id="#3", sheet_name="S1", cell_ref="B4", row_label="Unknown", col_label="値", raw_value=999, numeric_value=999.0),
+        SheetInputCell(item_id="#4", sheet_name="S1", cell_ref="B5", row_label="Empty", col_label="値", raw_value=10, numeric_value=10.0),
+    ]
+
+    def _cand(cid: str, anchor: str, tok: str) -> PdfCandidate:
+        return PdfCandidate(
+            cand_id=cid,
+            pdf_name="spec.pdf",
+            pdf_path="spec.pdf",
+            pdf_page=1,
+            anchor_text=anchor,
+            matched_token=tok,
+            line_snippet=f"{anchor} {tok}",
+            match_kind="anchor+exact_num",
+        )
+
+    pairs = [
+        (cells[0], [_cand("C1", "SS400", "245"), _cand("C2", "SS400", "400")]),
+        (cells[1], [_cand("C1", "SM490", "325")]),
+        (cells[2], [_cand("C1", "Other", "999")]),
+        (cells[3], []),
+    ]
+
+    requests_seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/systemone"
+        body = json.loads(request.content.decode("utf-8"))
+        requests_seen.append(body)
+        state = body["state"]
+        criteria = body["questions"]["candidate"]["criteria"]
+        assert "none" in criteria
+
+        if "[#1]" in state:
+            return httpx.Response(
+                200,
+                json={
+                    "answers": {
+                        "candidate": {
+                            "type": "choice",
+                            "choice": "C1",
+                            "probabilities": {"C1": 0.91, "C2": 0.06, "none": 0.03},
+                        }
+                    }
+                },
+            )
+        if "[#2]" in state:
+            return httpx.Response(
+                200,
+                json={
+                    "answers": {
+                        "candidate": {
+                            "type": "choice",
+                            "choice": "C1",
+                            "probabilities": {"C1": 0.65, "none": 0.35},
+                        }
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    "candidate": {
+                        "type": "choice",
+                        "choice": "none",
+                        "probabilities": {"C1": 0.15, "none": 0.85},
+                    }
+                }
+            },
+        )
+
+    matcher = SystemOneMatcher(
+        model="kev:latest",
+        base_url="http://localhost:11434",
+        ok_threshold=0.8,
+        warn_threshold=0.5,
+        concurrency=2,
+        transport=httpx.MockTransport(handler),
+    )
+    rows = matcher.match_all(pairs)
+
+    assert len(requests_seen) == 3  # #4 has no candidates, skipped without API call
+    assert [r.item_id for r in rows] == ["#1", "#2", "#3", "#4"]
+    assert rows[0].status == "OK"
+    assert rows[0].source_value_text == "245"
+    assert "0.91" in rows[0].notes
+    assert rows[1].status == "WARN"
+    assert rows[1].source_value_text == "325"
+    assert "0.65" in rows[1].notes
+    assert rows[2].status == "UNRESOLVED"
+    assert rows[3].status == "UNRESOLVED"
+
+
+def test_systemone_matcher_fallback_on_http_error() -> None:
+    import httpx
+
+    from markval.models import PdfCandidate
+    from markval.systemone import match_cells_with_systemone
+
+    cell = SheetInputCell(
+        item_id="#1",
+        sheet_name="S1",
+        cell_ref="B2",
+        row_label="SS400",
+        col_label="降伏点",
+        raw_value=245,
+        numeric_value=245.0,
+    )
+    cand = PdfCandidate(
+        cand_id="C1",
+        pdf_name="spec.pdf",
+        pdf_path="spec.pdf",
+        pdf_page=1,
+        anchor_text="SS400",
+        matched_token="245",
+        line_snippet="SS400 245",
+        match_kind="anchor+exact_num",
+    )
+
+    def error_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="Service Unavailable")
+
+    rows = match_cells_with_systemone(
+        [(cell, [cand])],
+        model="kev:latest",
+        concurrency=1,
+        transport=httpx.MockTransport(error_handler),
+    )
+    assert len(rows) == 1
+    assert rows[0].status == "OK"
+    assert "SystemOneフォールバック" in rows[0].notes
+
+
+def _make_scanned_pdf_with_blank_page(path: Path) -> Path:
+    with fitz.open() as src_doc:
+        src_page = src_doc.new_page(width=595, height=842)
+        src_page.insert_text((72, 120), "Co-60   5.2713   y")
+        png_bytes = src_page.get_pixmap(dpi=72).tobytes("png")
+
+    with fitz.open() as scanned:
+        p1 = scanned.new_page(width=595, height=842)
+        p1.insert_image(p1.rect, stream=png_bytes)
+        scanned.new_page(width=595, height=842)  # Truly blank page (should skip OCR)
+        scanned.save(path)
+    return path
+
+
+def test_yomitoku_ocr_fallback_cache_render_and_studio(tmp_path: Path) -> None:
+    import httpx
+
+    from markval.yomitoku_ocr import YomitokuOcrClient
+
+    scanned_pdf = _make_scanned_pdf_with_blank_page(tmp_path / " scanned_日本語.pdf".strip())
+    cache_dir = tmp_path / "ocr_cache"
+    calls: list[dict[str, object]] = []
+
+    def ocr_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/studio/v1/document/analyze"
+        assert request.headers["authorization"] == "Bearer ocr-secret-token"
+        assert request.headers["content-type"] == "image/png"
+        assert request.headers["x-yomitoku-document-id"].startswith("markval-")
+        assert request.headers["x-yomitoku-page-id"] == "page-1"
+        assert len(request.headers["x-yomitoku-operation-id"]) == 64
+        assert request.content.startswith(b"\x89PNG")
+
+        calls.append(dict(request.headers))
+        # Simulated 144 DPI image (2x of 595x842 points -> 1190x1684 pixels)
+        return httpx.Response(
+            200,
+            json={
+                "analysis_id": "ana-1",
+                "rotation": None,
+                "result": {
+                    "preprocess": None,
+                    "paragraphs": [],
+                    "tables": [],
+                    "figures": [],
+                    "words": [
+                        {
+                            "points": [[144, 220], [440, 220], [440, 250], [144, 250]],
+                            "content": "Co-60 5.2713",
+                            "direction": "horizontal",
+                            "rec_score": 0.99,
+                            "det_score": 0.98,
+                        },
+                        {
+                            "points": [[450, 220], [470, 220], [470, 250], [450, 250]],
+                            "content": "y",
+                            "direction": "horizontal",
+                            "rec_score": 0.99,
+                            "det_score": 0.98,
+                        },
+                    ],
+                },
+            },
+        )
+
+    ocr_client = YomitokuOcrClient(
+        base_url="http://127.0.0.1:8000",
+        api_key="ocr-secret-token",
+        dpi=144,
+        concurrency=1,
+        cache_dir=cache_dir,
+        transport=httpx.MockTransport(ocr_handler),
+    )
+
+    corpus = PdfCorpusIndex([scanned_pdf], ocr_client=ocr_client)
+    assert len(calls) == 1  # Page 1 OCRed; blank Page 2 skipped
+
+    cell = SheetInputCell(
+        item_id="#1",
+        sheet_name="計算",
+        cell_ref="B2",
+        row_label="Co-60",
+        col_label="半減期",
+        unit="y",
+        raw_value=5.2713,
+        numeric_value=5.2713,
+    )
+    cands = corpus.find_candidates_for_cell(cell)
+    assert cands
+    assert cands[0].pdf_page == 1
+    assert cands[0].matched_token == "5.2713"
+    assert cands[0].anchor_text == "Co-60"
+
+    # Second client with failing transport must hit disk cache without network calls
+    def fail_transport(_request: httpx.Request) -> httpx.Response:
+        raise AssertionError("OCR API should not be called when disk cache exists")
+
+    cached_client = YomitokuOcrClient(
+        base_url="http://127.0.0.1:8000",
+        api_key="ocr-secret-token",
+        dpi=144,
+        cache_dir=cache_dir,
+        transport=httpx.MockTransport(fail_transport),
+    )
+    cached_corpus = PdfCorpusIndex([scanned_pdf], ocr_client=cached_client)
+    assert cached_corpus.find_candidates_for_cell(cell)[0].matched_token == "5.2713"
+
+    # End-to-end highlight rendering on the scanned PDF using cached OCR coordinates
+    calc_xlsx = tmp_path / "calc.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "計算"
+    ws["A1"] = "核種"
+    ws["B1"] = "半減期 (y)"
+    ws["A2"] = "Co-60"
+    ws["B2"] = 5.2713
+    wb.save(calc_xlsx)
+
+    rows = [deterministic_fallback_row(cell, cands)]
+    summary = render_all_deliverables(
+        calc_xlsx,
+        rows,
+        [scanned_pdf],
+        tmp_path / "out_ocr",
+        with_previews=False,
+        ocr_client=cached_client,
+    )
+    assert summary.sheet_marks_placed == 1
+    assert summary.source_marks_placed == 1
+    assert not summary.warnings
+
+    # Studio extract_region & suggest_from_region on scanned PDF
+    state = StudioState([scanned_pdf], lib_dir=tmp_path / "lib", ocr_client=cached_client)
+    client = TestClient(create_studio_app(state))
+    r_reg_full = client.post(
+        "/api/extract-region",
+        json={"pdf_name": scanned_pdf.name, "pdf_page": 1, "bbox": [70, 105, 225, 130]},
+    ).json()
+    assert r_reg_full["raw_text"] == "Co-60 5.2713"
+
+    r_reg_val = client.post(
+        "/api/extract-region",
+        json={"pdf_name": scanned_pdf.name, "pdf_page": 1, "bbox": [140, 105, 225, 130]},
+    ).json()
+    assert r_reg_val["numeric_value"] == pytest.approx(5.2713)
+
+    r_sug = client.post(
+        "/api/suggest-from-region",
+        json={"pdf_name": scanned_pdf.name, "pdf_page": 1, "bbox": [140, 105, 225, 130], "use_llm": False},
+    ).json()
+    assert r_sug["anchor_text"] == "Co-60"
+    assert r_sug["numeric_value"] == pytest.approx(5.2713)
+
+
+def test_yomitoku_ocr_skips_text_pdf_and_handles_missing_key_or_errors(
+    tmp_path: Path,
+    sample_p107_pdf: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from markval.yomitoku_ocr import MissingOcrApiKeyError, YomitokuOcrClient
+
+    def fail_if_called(_request: httpx.Request) -> httpx.Response:
+        raise AssertionError("OCR should not be called")
+
+    # 1. Text-bearing PDF must not invoke OCR
+    text_client = YomitokuOcrClient(
+        api_key="ocr-secret",
+        cache_dir=tmp_path / "cache1",
+        transport=httpx.MockTransport(fail_if_called),
+    )
+    idx_text = PdfCorpusIndex([sample_p107_pdf], ocr_client=text_client)
+    assert idx_text.pages_by_pdf[sample_p107_pdf.name]
+
+    # 2. Missing API key skips OCR gracefully by default, raises in strict mode
+    monkeypatch.delenv("MARKVAL_OCR_API_KEY", raising=False)
+    monkeypatch.delenv("YOMITOKU_API_KEY", raising=False)
+    scanned_pdf = _make_scanned_pdf_with_blank_page(tmp_path / "scanned_nokey.pdf")
+
+    nokey_client = YomitokuOcrClient(
+        api_key="",
+        cache_dir=tmp_path / "cache2",
+        transport=httpx.MockTransport(fail_if_called),
+    )
+    idx_nokey = PdfCorpusIndex([scanned_pdf], ocr_client=nokey_client)
+    assert idx_nokey.pages_by_pdf[scanned_pdf.name][0].lines == []
+
+    strict_nokey_client = YomitokuOcrClient(
+        api_key="",
+        cache_dir=tmp_path / "cache3",
+        strict=True,
+        transport=httpx.MockTransport(fail_if_called),
+    )
+    with pytest.raises(MissingOcrApiKeyError):
+        PdfCorpusIndex([scanned_pdf], ocr_client=strict_nokey_client)
+
+    # 3. enable_ocr=False skips OCR
+    idx_disabled = PdfCorpusIndex([scanned_pdf], enable_ocr=False)
+    assert idx_disabled.pages_by_pdf[scanned_pdf.name][0].lines == []
+
+    # 4. HTTP 503 falls back gracefully without crashing
+    def err_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="Service Unavailable")
+
+    err_client = YomitokuOcrClient(
+        api_key="ocr-secret",
+        cache_dir=tmp_path / "cache4",
+        transport=httpx.MockTransport(err_handler),
+    )
+    idx_err = PdfCorpusIndex([scanned_pdf], ocr_client=err_client)
+    assert idx_err.pages_by_pdf[scanned_pdf.name][0].lines == []

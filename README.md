@@ -9,6 +9,7 @@ Pi や OpenCode などの軽量ハーネスからの **Agent Skill 実行** と�
 - Python 3.12 以上（`uv` 推奨）
 - LibreOffice（`soffice`：`.xlsx` からシート PDF を生成する際に使用）
 - OpenAI API 互換エンドポイントおよび API キー（`MARKVAL_API_KEY` または `OPENAI_API_KEY` が必須。`MARKVAL_MODEL` / `OPENAI_MODEL` でモデル、`MARKVAL_BASE_URL` / `OPENAI_BASE_URL` でベース URL を変更可。デフォルト: `https://api.openai.com/v1`, `gpt-4o-mini`）
+- Yomitoku OCR API（任意：文字が埋め込まれていない画像 PDF ページを自動 OCR する場合に使用。`MARKVAL_OCR_API_KEY` / `YOMITOKU_API_KEY` と `MARKVAL_OCR_BASE_URL` / `YOMITOKU_BASE_URL` を設定、デフォルト URL: `http://127.0.0.1:8000`、キャッシュ: `~/.cache/markval/ocr`、`--no-ocr` で無効化可）
 
 > **注意**: 出典 PDF ファイル（`pdfs/`）、サンプル Excel（`examples/`）、文献ライブラリ JSON（`library/`）、出力物（`output/`）はリポジトリには含まれていません。照合したい出典 PDF は `pdfs/` 等に配置し、サンプル Excel が必要な場合は下記の `scripts/` を実行して生成してください。
 

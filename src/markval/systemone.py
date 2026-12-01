@@ -10,6 +10,14 @@ from dataclasses import dataclass
 
 import httpx
 
+from .local_llm import deterministic_fallback_row
+from .models import (
+    EvidenceRow,
+    MatchStatus,
+    PdfCandidate,
+    SheetInputCell,
+    format_doc_location,
+)
 from .progress import progress_task
 
 DEFAULT_SYSTEMONE_MODEL = os.environ.get("MARKVAL_SYSTEMONE_MODEL", "").strip()
@@ -62,6 +70,13 @@ class LineContextItem:
         return "\n".join(lines)
 
 
+def _build_systemone_endpoint(base_url: str) -> str:
+    cleaned = base_url.rstrip("/")
+    if cleaned.endswith("/v1"):
+        return f"{cleaned}/systemone"
+    return f"{cleaned}/v1/systemone"
+
+
 class SystemOneFilter:
     """Client for `/v1/systemone` endpoints to filter noisy extracted lines."""
 
@@ -82,9 +97,7 @@ class SystemOneFilter:
         self._transport = transport
 
     def _endpoint(self) -> str:
-        if self.base_url.endswith("/v1"):
-            return f"{self.base_url}/systemone"
-        return f"{self.base_url}/v1/systemone"
+        return _build_systemone_endpoint(self.base_url)
 
     def score_line(self, client: httpx.Client, item: LineContextItem) -> float:
         """Return P(keep) in [0.0, 1.0] for a single line; falls back to 1.0 on transient errors."""
@@ -135,3 +148,206 @@ class SystemOneFilter:
                             kept.add(future_to_key[fut])
                         task.advance(1)
         return kept
+
+
+def _format_match_state(cell: SheetInputCell, cands: Sequence[PdfCandidate]) -> str:
+    lines = [
+        (
+            f'[{cell.item_id}] シート={cell.sheet_name}!{cell.cell_ref} | 行見出し="{cell.row_label}" | '
+            f'列見出し="{cell.col_label}" | 入力値={cell.raw_value} | 単位="{cell.unit}" | 備考="{cell.context_note}"'
+        )
+    ]
+    for c in cands:
+        doc_p = f"記載p.{c.doc_page}" if c.doc_page else ""
+        lines.append(
+            f'  - {c.cand_id}: {c.pdf_name} PDF_p.{c.pdf_page} ({doc_p} {c.section_hint}) '
+            f'[{c.match_kind}] anchor="{c.anchor_text}" token="{c.matched_token}" | 行抜粋: {c.line_snippet}'
+        )
+    return "\n".join(lines)
+
+
+def _build_candidate_question(cands: Sequence[PdfCandidate]) -> dict:
+    criteria: dict[str, str] = {
+        c.cand_id: (
+            f'{c.pdf_name} p.{c.pdf_page} [{c.match_kind}] '
+            f'anchor="{c.anchor_text}" token="{c.matched_token}"'
+        )
+        for c in cands
+    }
+    criteria["none"] = "候補の中に対応する根拠が見当たらない"
+    return {
+        "candidate": {
+            "type": "choice",
+            "instructions": (
+                "Choose the single best PDF candidate (C1..Ck) that serves as the evidence source "
+                "for the target input cell based on item name, condition, unit, and numeric value, "
+                "or choose 'none' if no candidate matches."
+            ),
+            "criteria": criteria,
+        }
+    }
+
+
+def _unresolved_evidence_row(cell: SheetInputCell, notes: str) -> EvidenceRow:
+    return EvidenceRow(
+        item_id=cell.item_id,
+        sheet_name=cell.sheet_name,
+        cell_ref=cell.cell_ref,
+        item_label=cell.combined_label,
+        sheet_value=cell.raw_value,
+        unit=cell.unit,
+        status="UNRESOLVED",
+        notes=notes,
+    )
+
+
+class SystemOneMatcher:
+    """Client for `/v1/systemone` endpoints to match input cells against PDF candidates."""
+
+    def __init__(
+        self,
+        model: str,
+        base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+        ok_threshold: float = 0.8,
+        warn_threshold: float = 0.5,
+        timeout: float = 30.0,
+        concurrency: int = 4,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.ok_threshold = ok_threshold
+        self.warn_threshold = warn_threshold
+        self.timeout = timeout
+        self.concurrency = max(1, concurrency)
+        self._transport = transport
+
+    def _endpoint(self) -> str:
+        return _build_systemone_endpoint(self.base_url)
+
+    def _score_to_status(self, score: float) -> MatchStatus:
+        if score >= self.ok_threshold:
+            return "OK"
+        if score >= self.warn_threshold:
+            return "WARN"
+        return "UNRESOLVED"
+
+    def match_cell(
+        self,
+        client: httpx.Client,
+        cell: SheetInputCell,
+        cands: list[PdfCandidate],
+    ) -> EvidenceRow:
+        """Select the best candidate for a single cell via `/v1/systemone` using returned probability."""
+        if not cands:
+            return _unresolved_evidence_row(cell, "一致する候補が見つかりませんでした")
+
+        cand_lookup = {c.cand_id: c for c in cands}
+        payload = {
+            "model": self.model,
+            "state": _format_match_state(cell, cands),
+            "questions": _build_candidate_question(cands),
+        }
+        try:
+            resp = client.post(self._endpoint(), json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            ans = data.get("answers", {}).get("candidate", {})
+            probs_raw = ans.get("probabilities", {})
+            probs: dict[str, float] = (
+                {str(k): float(v) for k, v in probs_raw.items()}
+                if isinstance(probs_raw, dict)
+                else {}
+            )
+            choice = str(ans.get("choice") or "").strip()
+            if not choice and probs:
+                choice = max(probs, key=lambda k: probs[k])
+            if not choice:
+                choice = "none"
+            score = probs.get(choice, 1.0 if choice != "none" else 0.0)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            _logger.warning("System One match failed for %s (%s!%s): %s", cell.item_id, cell.sheet_name, cell.cell_ref, exc)
+            fb = deterministic_fallback_row(cell, cands)
+            fb.notes = f"[SystemOneフォールバック: {exc}] {fb.notes}"
+            return fb
+
+        if choice == "none" or choice not in cand_lookup:
+            return _unresolved_evidence_row(cell, f"SystemOne: 該当根拠なし ({choice} p={score:.2f})")
+
+        chosen = cand_lookup[choice]
+        status = self._score_to_status(score)
+        if status == "UNRESOLVED":
+            return _unresolved_evidence_row(
+                cell,
+                f"SystemOne: {choice} の一致度不足 (p={score:.2f} < {self.warn_threshold:.2f})",
+            )
+
+        return EvidenceRow(
+            item_id=cell.item_id,
+            sheet_name=cell.sheet_name,
+            cell_ref=cell.cell_ref,
+            item_label=cell.combined_label,
+            sheet_value=cell.raw_value,
+            unit=cell.unit,
+            source_pdf=chosen.pdf_name,
+            pdf_page=chosen.pdf_page,
+            doc_page=format_doc_location(chosen.doc_page, chosen.section_hint),
+            anchor_text=chosen.anchor_text,
+            source_value_text=chosen.matched_token,
+            status=status,
+            notes=f"SystemOne: {choice} (一致度={score:.2f})",
+        )
+
+    def match_all(
+        self,
+        cell_candidates: Sequence[tuple[SheetInputCell, list[PdfCandidate]]],
+    ) -> list[EvidenceRow]:
+        """Match all input cells against their PDF candidates, preserving input order."""
+        if not cell_candidates:
+            return []
+        results: list[EvidenceRow | None] = [None] * len(cell_candidates)
+        limits = httpx.Limits(
+            max_connections=self.concurrency + 2,
+            max_keepalive_connections=self.concurrency,
+        )
+        with (
+            progress_task(f"System One matching ({self.model})", total=len(cell_candidates)) as task,
+            httpx.Client(timeout=self.timeout, limits=limits, transport=self._transport) as client,
+        ):
+            if self.concurrency == 1 or len(cell_candidates) == 1:
+                for idx, (cell, cands) in enumerate(cell_candidates):
+                    task.update(description=f"Matching {cell.item_id} ({cell.sheet_name}!{cell.cell_ref})")
+                    results[idx] = self.match_cell(client, cell, cands)
+                    task.advance(1)
+            else:
+                with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
+                    future_to_idx = {
+                        pool.submit(self.match_cell, client, cell, cands): idx
+                        for idx, (cell, cands) in enumerate(cell_candidates)
+                    }
+                    for fut in as_completed(future_to_idx):
+                        idx = future_to_idx[fut]
+                        results[idx] = fut.result()
+                        task.advance(1)
+        return [r for r in results if r is not None]
+
+
+def match_cells_with_systemone(
+    cell_candidates: Sequence[tuple[SheetInputCell, list[PdfCandidate]]],
+    model: str = DEFAULT_SYSTEMONE_MODEL or "kev:latest",
+    base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+    ok_threshold: float = 0.8,
+    warn_threshold: float = 0.5,
+    concurrency: int = 4,
+    transport: httpx.BaseTransport | None = None,
+) -> list[EvidenceRow]:
+    """Match input cells against PDF candidates using a `/v1/systemone` decision model."""
+    matcher = SystemOneMatcher(
+        model=model,
+        base_url=base_url,
+        ok_threshold=ok_threshold,
+        warn_threshold=warn_threshold,
+        concurrency=concurrency,
+        transport=transport,
+    )
+    return matcher.match_all(cell_candidates)

@@ -28,6 +28,7 @@ from .text_utils import (
     match_numeric_with_scales,
     normalize_compact,
 )
+from .yomitoku_ocr import YomitokuOcrClient
 
 DEFAULT_LIB_DIR = Path("library")
 _logger = logging.getLogger(__name__)
@@ -107,10 +108,12 @@ def build_library_draft(
     systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
     systemone_threshold: float = 0.5,
     systemone_concurrency: int = 4,
+    ocr_client: YomitokuOcrClient | None = None,
+    enable_ocr: bool = True,
 ) -> SourceLibraryDoc:
     """Mechanically extract an initial curated library draft, optionally filtered by a System One model."""
     path = Path(pdf_path).resolve()
-    index = PdfCorpusIndex([path])
+    index = PdfCorpusIndex([path], ocr_client=ocr_client, enable_ocr=enable_ocr)
     pages = index.pages_by_pdf.get(path.name, [])
     meta = index.doc_meta_by_pdf.get(path.name, "")
     category = _infer_category(meta, path.stem)
@@ -222,6 +225,8 @@ def filter_library_doc(
     systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
     systemone_threshold: float = 0.5,
     systemone_concurrency: int = 4,
+    ocr_client: YomitokuOcrClient | None = None,
+    enable_ocr: bool = True,
 ) -> SourceLibraryDoc:
     """Filter noisy auto-extracted records in an existing library doc using a System One model.
 
@@ -240,7 +245,7 @@ def filter_library_doc(
     pages_by_num: dict[int, IndexedPage] = {}
     resolved_pdf = Path(pdf_path).resolve() if pdf_path else (Path(doc.pdf_path) if doc.pdf_path else None)
     if resolved_pdf is not None and resolved_pdf.exists():
-        idx = PdfCorpusIndex([resolved_pdf])
+        idx = PdfCorpusIndex([resolved_pdf], ocr_client=ocr_client, enable_ocr=enable_ocr)
         for pg in idx.pages_by_pdf.get(resolved_pdf.name, []):
             pages_by_num[pg.pdf_page] = pg
 
@@ -324,6 +329,8 @@ def load_library_doc(
     systemone_model: str | None = None,
     systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
     systemone_threshold: float = 0.5,
+    ocr_client: YomitokuOcrClient | None = None,
+    enable_ocr: bool = True,
 ) -> SourceLibraryDoc | None:
     json_path = library_json_path(pdf_path, lib_dir)
     if json_path.exists():
@@ -334,6 +341,8 @@ def load_library_doc(
             systemone_model=systemone_model,
             systemone_base_url=systemone_base_url,
             systemone_threshold=systemone_threshold,
+            ocr_client=ocr_client,
+            enable_ocr=enable_ocr,
         )
         save_library_doc(doc, lib_dir)
         return doc

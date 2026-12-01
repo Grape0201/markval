@@ -21,6 +21,7 @@ from .text_utils import (
     parse_pdf_number,
     strip_trailing_footnote,
 )
+from .yomitoku_ocr import YomitokuOcrClient
 
 __all__ = [
     "IndexedPage",
@@ -71,16 +72,26 @@ class IndexedPage:
     num_spans: list[WordSpan]
 
 
-def extract_page_lines(page: fitz.Page) -> list[LineEntry]:
-    """Cluster PyMuPDF page words into top-to-bottom, left-to-right lines."""
-    raw_words = page.get_text("words")
-    words_sorted = sorted(raw_words, key=lambda w: (round(w[1] / 3.5), w[0]))
+def _cluster_word_boxes(
+    raw_items: list[tuple[fitz.Rect, str]],
+    *,
+    match_center_y: bool = False,
+) -> list[LineEntry]:
+    words_sorted = sorted(raw_items, key=lambda item: (round(item[0].y0 / 3.5), item[0].x0))
 
     lines: list[LineEntry] = []
-    for w in words_sorted:
-        rect = fitz.Rect(w[0], w[1], w[2], w[3])
-        txt = w[4]
-        if lines and abs(rect.y0 - lines[-1].y0) <= 4.0:
+    for rect, txt in words_sorted:
+        same_line = False
+        if lines:
+            prev = lines[-1]
+            if abs(rect.y0 - prev.y0) <= 4.0:
+                same_line = True
+            elif match_center_y:
+                cy = (rect.y0 + rect.y1) * 0.5
+                p_cy = (prev.y0 + prev.y1) * 0.5
+                if abs(cy - p_cy) <= 4.0:
+                    same_line = True
+        if same_line:
             line = lines[-1]
             line.y0 = min(line.y0, rect.y0)
             line.y1 = max(line.y1, rect.y1)
@@ -98,6 +109,25 @@ def extract_page_lines(page: fitz.Page) -> list[LineEntry]:
         line.norm_compact = normalize_compact(line.text)
 
     return lines
+
+
+def extract_page_lines(
+    page: fitz.Page,
+    *,
+    ocr_client: YomitokuOcrClient | None = None,
+    enable_ocr: bool = True,
+) -> list[LineEntry]:
+    """Cluster page words into lines, falling back to Yomitoku OCR when a page has no embedded text."""
+    raw_words = page.get_text("words")
+    if raw_words:
+        return _cluster_word_boxes([(fitz.Rect(w[0], w[1], w[2], w[3]), str(w[4])) for w in raw_words])
+    if not enable_ocr:
+        return []
+    client = ocr_client if ocr_client is not None else YomitokuOcrClient()
+    ocr_words = client.extract_page_words(page)
+    if not ocr_words:
+        return []
+    return _cluster_word_boxes([(w.to_rect(), w.text) for w in ocr_words], match_center_y=True)
 
 
 def _extract_num_spans(lines: list[LineEntry]) -> list[WordSpan]:
@@ -153,7 +183,15 @@ def _union_rects(words: list[WordSpan]) -> fitz.Rect:
 class PdfCorpusIndex:
     """Fast in-memory index across one or more reference PDFs."""
 
-    def __init__(self, pdf_paths: list[str | Path]) -> None:
+    def __init__(
+        self,
+        pdf_paths: list[str | Path],
+        *,
+        ocr_client: YomitokuOcrClient | None = None,
+        enable_ocr: bool = True,
+    ) -> None:
+        self.enable_ocr = enable_ocr
+        self.ocr_client = ocr_client if ocr_client is not None else (YomitokuOcrClient() if enable_ocr else None)
         self.pages_by_pdf: dict[str, list[IndexedPage]] = {}
         self.path_by_name: dict[str, Path] = {}
         self.doc_meta_by_pdf: dict[str, str] = {}
@@ -169,35 +207,45 @@ class PdfCorpusIndex:
         carry_section = ""
         meta_parts: list[str] = [path.stem]
 
-        with fitz.open(path) as doc, progress_task(f"Indexing {path.name}", total=len(doc)) as task:
-            for p_idx in range(len(doc)):
-                page = doc[p_idx]
-                lines = extract_page_lines(page)
-                num_spans = _extract_num_spans(lines)
+        with fitz.open(path) as doc:
+            if self.enable_ocr and self.ocr_client is not None:
+                textless_indices = [i for i in range(len(doc)) if not doc[i].get_text("words")]
+                if textless_indices:
+                    self.ocr_client.prefetch_pages(doc, textless_indices, label=path.name)
 
-                if p_idx < 3 or len(meta_parts) < 6:
-                    for ln in lines[:6]:
-                        nt = normalize_text(ln.text)
-                        if 4 <= len(nt) <= 80 and parse_pdf_number(nt) is None and nt not in meta_parts:
-                            meta_parts.append(nt)
-
-                doc_page = self._detect_doc_page(lines, page.rect.height)
-                section_hint = self._detect_section(lines)
-                if section_hint and any(section_hint.startswith(p) for p in ("別表", "付表", "表", "Table")):
-                    carry_section = section_hint
-                elif not section_hint and carry_section and lines:
-                    section_hint = f"{carry_section}（続）"
-
-                indexed.append(
-                    IndexedPage(
-                        pdf_page=p_idx + 1,
-                        doc_page=doc_page,
-                        section_hint=section_hint,
-                        lines=lines,
-                        num_spans=num_spans,
+            with progress_task(f"Indexing {path.name}", total=len(doc)) as task:
+                for p_idx in range(len(doc)):
+                    page = doc[p_idx]
+                    lines = extract_page_lines(
+                        page,
+                        ocr_client=self.ocr_client,
+                        enable_ocr=self.enable_ocr,
                     )
-                )
-                task.advance(1)
+                    num_spans = _extract_num_spans(lines)
+
+                    if p_idx < 3 or len(meta_parts) < 6:
+                        for ln in lines[:6]:
+                            nt = normalize_text(ln.text)
+                            if 4 <= len(nt) <= 80 and parse_pdf_number(nt) is None and nt not in meta_parts:
+                                meta_parts.append(nt)
+
+                    doc_page = self._detect_doc_page(lines, page.rect.height)
+                    section_hint = self._detect_section(lines)
+                    if section_hint and any(section_hint.startswith(p) for p in ("別表", "付表", "表", "Table")):
+                        carry_section = section_hint
+                    elif not section_hint and carry_section and lines:
+                        section_hint = f"{carry_section}（続）"
+
+                    indexed.append(
+                        IndexedPage(
+                            pdf_page=p_idx + 1,
+                            doc_page=doc_page,
+                            section_hint=section_hint,
+                            lines=lines,
+                            num_spans=num_spans,
+                        )
+                    )
+                    task.advance(1)
         return indexed, " ".join(meta_parts)
 
     @staticmethod
@@ -677,12 +725,15 @@ def locate_evidence_rect(
     page: fitz.Page,
     anchor_text: str,
     source_value_text: str,
+    *,
+    ocr_client: YomitokuOcrClient | None = None,
+    enable_ocr: bool = True,
 ) -> tuple[fitz.Rect | None, fitz.Rect | None]:
     """Deterministically find (value_rect, anchor_rect) on a PyMuPDF page.
 
     Uses the anchor's Y-coordinate band to disambiguate repeated numbers in dense tables.
     """
-    lines = extract_page_lines(page)
+    lines = extract_page_lines(page, ocr_client=ocr_client, enable_ocr=enable_ocr)
     anchor_rects = _locate_anchor_rects(lines, anchor_text)
     val_candidates = _locate_value_candidates(lines, source_value_text)
 

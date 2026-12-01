@@ -26,7 +26,6 @@ from .local_llm import (
     MissingApiKeyError,
     deterministic_fallback_row,
     extract_context_with_llm,
-    match_cells_with_local_llm,
     resolve_api_key,
 )
 from .models import (
@@ -45,7 +44,12 @@ from .sheet_inspector import (
     inspect_workbook,
 )
 from .studio_server import run_studio_server
-from .systemone import DEFAULT_SYSTEMONE_BASE_URL, DEFAULT_SYSTEMONE_MODEL
+from .systemone import (
+    DEFAULT_SYSTEMONE_BASE_URL,
+    DEFAULT_SYSTEMONE_MODEL,
+    match_cells_with_systemone,
+)
+from .yomitoku_ocr import DEFAULT_OCR_CONCURRENCY, YomitokuOcrClient
 
 app = typer.Typer(
     name="markval",
@@ -81,6 +85,66 @@ ApiKeyOpt = Annotated[
         help="OpenAI-compatible API key (required for LLM calls)",
     ),
 ]
+OcrOpt = Annotated[
+    bool,
+    typer.Option("--ocr/--no-ocr", help="Use Yomitoku OCR API when a PDF page has no embedded text"),
+]
+OcrBaseUrlOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--ocr-base-url",
+        envvar=["MARKVAL_OCR_BASE_URL", "YOMITOKU_BASE_URL"],
+        help="Yomitoku OCR API base URL (default: http://127.0.0.1:8000)",
+    ),
+]
+OcrApiKeyOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--ocr-api-key",
+        envvar=["MARKVAL_OCR_API_KEY", "YOMITOKU_API_KEY"],
+        help="Yomitoku OCR Bearer API key",
+    ),
+]
+OcrDpiOpt = Annotated[
+    int | None,
+    typer.Option(
+        "--ocr-dpi",
+        envvar="MARKVAL_OCR_DPI",
+        help="PNG rendering DPI for Yomitoku OCR (default: 200)",
+    ),
+]
+OcrConcurrencyOpt = Annotated[
+    int,
+    typer.Option("--ocr-concurrency", help="Parallel Yomitoku OCR API requests"),
+]
+OcrCacheDirOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--ocr-cache-dir",
+        envvar="MARKVAL_OCR_CACHE_DIR",
+        help="Directory for cached OCR page results (default: ~/.cache/markval/ocr)",
+    ),
+]
+
+
+def _build_ocr_client(
+    *,
+    ocr: bool,
+    ocr_base_url: str | None,
+    ocr_api_key: str | None,
+    ocr_dpi: int | None,
+    ocr_concurrency: int,
+    ocr_cache_dir: str | None,
+) -> YomitokuOcrClient | None:
+    if not ocr:
+        return None
+    return YomitokuOcrClient(
+        base_url=ocr_base_url,
+        api_key=ocr_api_key,
+        dpi=ocr_dpi,
+        concurrency=ocr_concurrency,
+        cache_dir=ocr_cache_dir,
+    )
 
 
 def _print_json(data: object) -> None:
@@ -213,6 +277,12 @@ def candidates(
     color: ColorOpt = None,
     select_color: SelectColorOpt = False,
     all_colors: AllColorsOpt = False,
+    ocr: OcrOpt = True,
+    ocr_base_url: OcrBaseUrlOpt = None,
+    ocr_api_key: OcrApiKeyOpt = None,
+    ocr_dpi: OcrDpiOpt = None,
+    ocr_concurrency: OcrConcurrencyOpt = DEFAULT_OCR_CONCURRENCY,
+    ocr_cache_dir: OcrCacheDirOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
     """List sheet input cells with top PDF source candidates."""
@@ -224,8 +294,16 @@ def candidates(
         all_colors=all_colors,
         json_out=json_out,
     )
+    ocr_client = _build_ocr_client(
+        ocr=ocr,
+        ocr_base_url=ocr_base_url,
+        ocr_api_key=ocr_api_key,
+        ocr_dpi=ocr_dpi,
+        ocr_concurrency=ocr_concurrency,
+        ocr_cache_dir=ocr_cache_dir,
+    )
     log_step(f"Indexing {len(pdfs)} PDF(s)...")
-    index = PdfCorpusIndex(list(pdfs))
+    index = PdfCorpusIndex(list(pdfs), ocr_client=ocr_client, enable_ocr=ocr)
     libs = _load_relevant_libraries(pdfs, lib_dir)
     log_step(f"Searching candidates for {len(cells)} cell(s)...")
     payload = []
@@ -257,11 +335,25 @@ def search(
     query: Annotated[str, typer.Option("-q", "--query")] = "",
     value: Annotated[float | None, typer.Option("-v", "--value")] = None,
     top_k: Annotated[int, typer.Option("--top-k")] = 8,
+    ocr: OcrOpt = True,
+    ocr_base_url: OcrBaseUrlOpt = None,
+    ocr_api_key: OcrApiKeyOpt = None,
+    ocr_dpi: OcrDpiOpt = None,
+    ocr_concurrency: OcrConcurrencyOpt = DEFAULT_OCR_CONCURRENCY,
+    ocr_cache_dir: OcrCacheDirOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
     """Search source PDFs by nuclide/keyword and/or numeric value."""
+    ocr_client = _build_ocr_client(
+        ocr=ocr,
+        ocr_base_url=ocr_base_url,
+        ocr_api_key=ocr_api_key,
+        ocr_dpi=ocr_dpi,
+        ocr_concurrency=ocr_concurrency,
+        ocr_cache_dir=ocr_cache_dir,
+    )
     log_step(f"Indexing {len(pdfs)} PDF(s)...")
-    index = PdfCorpusIndex(list(pdfs))
+    index = PdfCorpusIndex(list(pdfs), ocr_client=ocr_client, enable_ocr=ocr)
     log_step("Searching indexed pages...")
     cands = index.search_query(query=query, value=value, max_results=top_k)
     if json_out:
@@ -284,6 +376,12 @@ def write_table(
     color: ColorOpt = None,
     select_color: SelectColorOpt = False,
     all_colors: AllColorsOpt = False,
+    ocr: OcrOpt = True,
+    ocr_base_url: OcrBaseUrlOpt = None,
+    ocr_api_key: OcrApiKeyOpt = None,
+    ocr_dpi: OcrDpiOpt = None,
+    ocr_concurrency: OcrConcurrencyOpt = DEFAULT_OCR_CONCURRENCY,
+    ocr_cache_dir: OcrCacheDirOpt = None,
 ) -> None:
     """Build 3_evidence_table.xlsx deterministically + optional agent JSON overrides."""
     log_step(f"Extracting target cells from {xlsx}...")
@@ -293,8 +391,16 @@ def write_table(
         select_color=select_color,
         all_colors=all_colors,
     )
+    ocr_client = _build_ocr_client(
+        ocr=ocr,
+        ocr_base_url=ocr_base_url,
+        ocr_api_key=ocr_api_key,
+        ocr_dpi=ocr_dpi,
+        ocr_concurrency=ocr_concurrency,
+        ocr_cache_dir=ocr_cache_dir,
+    )
     log_step(f"Indexing {len(pdfs)} PDF(s)...")
-    index = PdfCorpusIndex(list(pdfs))
+    index = PdfCorpusIndex(list(pdfs), ocr_client=ocr_client, enable_ocr=ocr)
     libs = _load_relevant_libraries(pdfs, lib_dir)
     log_step(f"Matching {len(cells)} cell(s) deterministically...")
     base_rows: dict[str, EvidenceRow] = {}
@@ -337,13 +443,39 @@ def match(
     model: Annotated[str, typer.Option("--model")] = DEFAULT_MODEL,
     base_url: Annotated[str, typer.Option("--base-url", help="OpenAI-compatible API base URL")] = DEFAULT_BASE_URL,
     api_key: ApiKeyOpt = None,
+    systemone_model: Annotated[
+        str,
+        typer.Option(
+            "--systemone-model",
+            envvar="MARKVAL_SYSTEMONE_MODEL",
+            help="System One model name for candidate matching (e.g. 'kev:latest')",
+        ),
+    ] = DEFAULT_SYSTEMONE_MODEL or "kev:latest",
+    systemone_base_url: Annotated[
+        str,
+        typer.Option(
+            "--systemone-base-url",
+            envvar="MARKVAL_SYSTEMONE_BASE_URL",
+            help="System One endpoint base URL",
+        ),
+    ] = DEFAULT_SYSTEMONE_BASE_URL,
+    concurrency: Annotated[
+        int,
+        typer.Option("--concurrency", help="Parallel /v1/systemone requests"),
+    ] = 4,
     top_k: Annotated[int, typer.Option("--top-k")] = 5,
     lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
     color: ColorOpt = None,
     select_color: SelectColorOpt = False,
     all_colors: AllColorsOpt = False,
+    ocr: OcrOpt = True,
+    ocr_base_url: OcrBaseUrlOpt = None,
+    ocr_api_key: OcrApiKeyOpt = None,
+    ocr_dpi: OcrDpiOpt = None,
+    ocr_concurrency: OcrConcurrencyOpt = DEFAULT_OCR_CONCURRENCY,
+    ocr_cache_dir: OcrCacheDirOpt = None,
 ) -> None:
-    """Extract sheet context & match against PDFs via OpenAI-compatible LLM -> 3_evidence_table.xlsx."""
+    """Extract sheet context & match against PDFs via System One -> 3_evidence_table.xlsx."""
     try:
         resolved_key = resolve_api_key(api_key)
     except MissingApiKeyError as exc:
@@ -367,15 +499,28 @@ def match(
             base_url=base_url,
             api_key=resolved_key,
         )
+    ocr_client = _build_ocr_client(
+        ocr=ocr,
+        ocr_base_url=ocr_base_url,
+        ocr_api_key=ocr_api_key,
+        ocr_dpi=ocr_dpi,
+        ocr_concurrency=ocr_concurrency,
+        ocr_cache_dir=ocr_cache_dir,
+    )
     log_step(f"Indexing {len(pdfs)} PDF(s)...")
-    index = PdfCorpusIndex(list(pdfs))
+    index = PdfCorpusIndex(list(pdfs), ocr_client=ocr_client, enable_ocr=ocr)
     libs = _load_relevant_libraries(pdfs, lib_dir)
     log_step(f"Searching candidates for {len(cells)} cell(s)...")
     pairs = [(cell, _find_combined_candidates(cell, index, libs, top_k)) for cell in cells]
-    log_step(f"Matching {len(pairs)} cell(s) with {model}...")
-    rows = match_cells_with_local_llm(pairs, model=model, base_url=base_url, api_key=resolved_key)
+    log_step(f"Matching {len(pairs)} cell(s) with System One ({systemone_model})...")
+    rows = match_cells_with_systemone(
+        pairs,
+        model=systemone_model,
+        base_url=systemone_base_url,
+        concurrency=concurrency,
+    )
     table_path = write_evidence_table(rows, Path(out_dir) / "3_evidence_table.xlsx")
-    print(f"Matched {len(rows)} items with model '{model}' -> {table_path}")
+    print(f"Matched {len(rows)} items with System One '{systemone_model}' -> {table_path}")
     for r in rows:
         print(
             f"  {r.item_id}\t[{r.status}]\t{r.item_label} ({r.sheet_value}) -> "
@@ -390,17 +535,33 @@ def render(
     pdfs: Annotated[list[str] | None, typer.Argument(help="Optional explicit source PDF paths")] = None,
     out_dir: Annotated[str, typer.Option("-o", "--out-dir")] = "output",
     no_previews: Annotated[bool, typer.Option("--no-previews")] = False,
+    ocr: OcrOpt = True,
+    ocr_base_url: OcrBaseUrlOpt = None,
+    ocr_api_key: OcrApiKeyOpt = None,
+    ocr_dpi: OcrDpiOpt = None,
+    ocr_concurrency: OcrConcurrencyOpt = DEFAULT_OCR_CONCURRENCY,
+    ocr_cache_dir: OcrCacheDirOpt = None,
 ) -> None:
     """Deterministically render marked sheet PDF & marked source PDFs from 3_evidence_table.xlsx."""
     rows = read_evidence_table(table)
     log_step(f"Rendering deliverables for {len(rows)} row(s) -> {out_dir}...")
     src_pdfs = _resolve_source_pdfs(rows, pdfs or [], Path(xlsx).resolve().parent)
+    ocr_client = _build_ocr_client(
+        ocr=ocr,
+        ocr_base_url=ocr_base_url,
+        ocr_api_key=ocr_api_key,
+        ocr_dpi=ocr_dpi,
+        ocr_concurrency=ocr_concurrency,
+        ocr_cache_dir=ocr_cache_dir,
+    )
     summary = render_all_deliverables(
         xlsx_path=xlsx,
         rows=rows,
         source_pdfs=src_pdfs,
         out_dir=out_dir,
         with_previews=not no_previews,
+        ocr_client=ocr_client,
+        enable_ocr=ocr,
     )
     print(f"Deliverable 1 (Marked Sheet PDF): {summary.marked_sheet_pdf} ({summary.sheet_marks_placed} marks)")
     for p in summary.marked_source_pdfs:
@@ -423,14 +584,40 @@ def auto(
     model: Annotated[str, typer.Option("--model")] = DEFAULT_MODEL,
     base_url: Annotated[str, typer.Option("--base-url", help="OpenAI-compatible API base URL")] = DEFAULT_BASE_URL,
     api_key: ApiKeyOpt = None,
+    systemone_model: Annotated[
+        str,
+        typer.Option(
+            "--systemone-model",
+            envvar="MARKVAL_SYSTEMONE_MODEL",
+            help="System One model name for candidate matching (e.g. 'kev:latest')",
+        ),
+    ] = DEFAULT_SYSTEMONE_MODEL or "kev:latest",
+    systemone_base_url: Annotated[
+        str,
+        typer.Option(
+            "--systemone-base-url",
+            envvar="MARKVAL_SYSTEMONE_BASE_URL",
+            help="System One endpoint base URL",
+        ),
+    ] = DEFAULT_SYSTEMONE_BASE_URL,
+    concurrency: Annotated[
+        int,
+        typer.Option("--concurrency", help="Parallel /v1/systemone requests"),
+    ] = 4,
     top_k: Annotated[int, typer.Option("--top-k")] = 5,
     lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
     color: ColorOpt = None,
     select_color: SelectColorOpt = False,
     all_colors: AllColorsOpt = False,
     no_previews: Annotated[bool, typer.Option("--no-previews")] = False,
+    ocr: OcrOpt = True,
+    ocr_base_url: OcrBaseUrlOpt = None,
+    ocr_api_key: OcrApiKeyOpt = None,
+    ocr_dpi: OcrDpiOpt = None,
+    ocr_concurrency: OcrConcurrencyOpt = DEFAULT_OCR_CONCURRENCY,
+    ocr_cache_dir: OcrCacheDirOpt = None,
 ) -> None:
-    """Run OpenAI-compatible LLM context+match + PDF highlighter rendering end-to-end."""
+    """Run LLM context extraction, System One matching & PDF highlighter rendering end-to-end."""
     match(
         xlsx=xlsx,
         pdfs=pdfs,
@@ -438,11 +625,20 @@ def auto(
         model=model,
         base_url=base_url,
         api_key=api_key,
+        systemone_model=systemone_model,
+        systemone_base_url=systemone_base_url,
+        concurrency=concurrency,
         top_k=top_k,
         lib_dir=lib_dir,
         color=color,
         select_color=select_color,
         all_colors=all_colors,
+        ocr=ocr,
+        ocr_base_url=ocr_base_url,
+        ocr_api_key=ocr_api_key,
+        ocr_dpi=ocr_dpi,
+        ocr_concurrency=ocr_concurrency,
+        ocr_cache_dir=ocr_cache_dir,
     )
     render(
         xlsx=xlsx,
@@ -450,6 +646,12 @@ def auto(
         pdfs=pdfs,
         out_dir=out_dir,
         no_previews=no_previews,
+        ocr=ocr,
+        ocr_base_url=ocr_base_url,
+        ocr_api_key=ocr_api_key,
+        ocr_dpi=ocr_dpi,
+        ocr_concurrency=ocr_concurrency,
+        ocr_cache_dir=ocr_cache_dir,
     )
 
 
@@ -489,8 +691,22 @@ def build_library(
         bool,
         typer.Option("--dry-run", help="Report record counts without writing JSON files"),
     ] = False,
+    ocr: OcrOpt = True,
+    ocr_base_url: OcrBaseUrlOpt = None,
+    ocr_api_key: OcrApiKeyOpt = None,
+    ocr_dpi: OcrDpiOpt = None,
+    ocr_concurrency: OcrConcurrencyOpt = DEFAULT_OCR_CONCURRENCY,
+    ocr_cache_dir: OcrCacheDirOpt = None,
 ) -> None:
     """Build or clean per-literature library JSONs using a System One decision model."""
+    ocr_client = _build_ocr_client(
+        ocr=ocr,
+        ocr_base_url=ocr_base_url,
+        ocr_api_key=ocr_api_key,
+        ocr_dpi=ocr_dpi,
+        ocr_concurrency=ocr_concurrency,
+        ocr_cache_dir=ocr_cache_dir,
+    )
     for idx, pdf in enumerate(pdfs, start=1):
         pdf_path = Path(pdf).resolve()
         if not pdf_path.exists():
@@ -509,11 +725,13 @@ def build_library(
                 systemone_base_url=systemone_base_url,
                 systemone_threshold=threshold,
                 systemone_concurrency=concurrency,
+                ocr_client=ocr_client,
+                enable_ocr=ocr,
             )
             mode = "filtered"
         else:
             log_step(f"Extracting draft records from {pdf_path.name}...")
-            raw_doc = build_library_draft(pdf_path)
+            raw_doc = build_library_draft(pdf_path, ocr_client=ocr_client, enable_ocr=ocr)
             before_count = len(raw_doc.records)
             log_step(f"Filtering {before_count} draft records with {systemone_model}...")
             doc = filter_library_doc(
@@ -523,6 +741,8 @@ def build_library(
                 systemone_base_url=systemone_base_url,
                 systemone_threshold=threshold,
                 systemone_concurrency=concurrency,
+                ocr_client=ocr_client,
+                enable_ocr=ocr,
             )
             mode = "rebuilt"
 
@@ -570,6 +790,12 @@ def studio(
     ] = 0.5,
     port: Annotated[int, typer.Option("--port")] = 8765,
     no_open: Annotated[bool, typer.Option("--no-open", help="Do not open browser automatically")] = False,
+    ocr: OcrOpt = True,
+    ocr_base_url: OcrBaseUrlOpt = None,
+    ocr_api_key: OcrApiKeyOpt = None,
+    ocr_dpi: OcrDpiOpt = None,
+    ocr_concurrency: OcrConcurrencyOpt = DEFAULT_OCR_CONCURRENCY,
+    ocr_cache_dir: OcrCacheDirOpt = None,
 ) -> None:
     """Launch local web GUI to curate, edit, and save per-literature JSON libraries."""
     resolved_pdfs = list(pdfs or [])
@@ -582,6 +808,14 @@ def studio(
     if not resolved_pdfs:
         typer.echo("No reference PDFs found in current directory. Pass PDF paths explicitly.", err=True)
         raise typer.Exit(code=1)
+    ocr_client = _build_ocr_client(
+        ocr=ocr,
+        ocr_base_url=ocr_base_url,
+        ocr_api_key=ocr_api_key,
+        ocr_dpi=ocr_dpi,
+        ocr_concurrency=ocr_concurrency,
+        ocr_cache_dir=ocr_cache_dir,
+    )
     run_studio_server(
         pdf_paths=resolved_pdfs,
         lib_dir=lib_dir,
@@ -593,6 +827,8 @@ def studio(
         systemone_model=systemone_model,
         systemone_base_url=systemone_base_url,
         systemone_threshold=systemone_threshold,
+        ocr_client=ocr_client,
+        enable_ocr=ocr,
     )
 
 
