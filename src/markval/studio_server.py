@@ -13,10 +13,11 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 from .library import (
-    DEFAULT_LIB_DIR,
     build_library_draft,
+    cache_source_pdf,
     library_json_path,
     load_library_doc,
+    resolve_docs_dir,
     save_library_doc,
 )
 from .local_llm import DEFAULT_BASE_URL, DEFAULT_MODEL, suggest_curated_record_with_llm
@@ -56,12 +57,12 @@ class _SuggestRegionRequest(_ExtractRegionRequest):
 
 
 class StudioState:
-    """In-process state holding registered reference PDFs and library directory."""
+    """In-process state holding registered reference PDFs and unified cache directory."""
 
     def __init__(
         self,
         pdf_paths: Sequence[str | Path],
-        lib_dir: str | Path = DEFAULT_LIB_DIR,
+        lib_dir: str | Path | None = None,
         model: str = DEFAULT_MODEL,
         base_url: str = DEFAULT_BASE_URL,
         api_key: str | None = None,
@@ -71,9 +72,12 @@ class StudioState:
         systemone_threshold: float = 0.5,
         ocr_client: YomitokuOcrClient | None = None,
         enable_ocr: bool = True,
+        cache_dir: str | Path | None = None,
     ) -> None:
-        self.lib_dir = Path(lib_dir).resolve()
-        self.lib_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir = Path(cache_dir).expanduser().resolve() if cache_dir is not None else None
+        self.docs_dir = resolve_docs_dir(cache_dir=self.cache_dir, lib_dir=lib_dir).resolve()
+        self.docs_dir.mkdir(parents=True, exist_ok=True)
+        self.lib_dir = self.docs_dir
         self.model = model
         self.base_url = base_url
         self.api_key = api_key
@@ -82,12 +86,22 @@ class StudioState:
         self.systemone_api_key = systemone_api_key
         self.systemone_threshold = systemone_threshold
         self.enable_ocr = enable_ocr
-        self.ocr_client = ocr_client if ocr_client is not None else (YomitokuOcrClient() if enable_ocr else None)
+        if ocr_client is not None:
+            self.ocr_client = ocr_client
+        elif enable_ocr:
+            self.ocr_client = YomitokuOcrClient(
+                cache_dir=(self.cache_dir / "ocr") if self.cache_dir is not None else None
+            )
+        else:
+            self.ocr_client = None
         self.pdf_by_name: dict[str, Path] = {}
+        self.original_pdf_by_name: dict[str, str] = {}
         for p in pdf_paths:
             path = Path(p).resolve()
-            if path.exists() and path.suffix.lower() == ".pdf":
-                self.pdf_by_name[path.name] = path
+            if path.is_file() and path.suffix.lower() == ".pdf":
+                cached_pdf, _ = cache_source_pdf(path, lib_dir=self.docs_dir)
+                self.pdf_by_name[cached_pdf.name] = cached_pdf
+                self.original_pdf_by_name[cached_pdf.name] = str(path) if path != cached_pdf else ""
 
     def _get_pdf_path(self, pdf_name: str) -> Path:
         pdf_path = self.pdf_by_name.get(pdf_name)
@@ -98,21 +112,22 @@ class StudioState:
     def list_docs(self) -> list[dict]:
         items: list[dict] = []
         for name, pdf_path in sorted(self.pdf_by_name.items()):
-            jp = library_json_path(pdf_path, self.lib_dir)
-            has_json = jp.exists()
+            jp = library_json_path(pdf_path, self.docs_dir)
+            has_json = False
             rec_count = 0
             verified_count = 0
             total_pages = 0
             category = ""
-            if has_json:
-                try:
-                    doc = SourceLibraryDoc.model_validate_json(jp.read_text(encoding="utf-8"))
+            try:
+                doc = load_library_doc(pdf_path, self.docs_dir)
+                if doc is not None:
+                    has_json = True
                     rec_count = len(doc.records)
                     verified_count = sum(1 for r in doc.records if r.verified)
                     total_pages = doc.total_pages
                     category = doc.category
-                except (OSError, ValueError):
-                    has_json = False
+            except (OSError, ValueError):
+                has_json = False
             if total_pages == 0:
                 with fitz.open(pdf_path) as d:
                     total_pages = len(d)
@@ -132,7 +147,7 @@ class StudioState:
 
     def load_doc(self, pdf_name: str, rebuild: bool = False) -> dict:
         pdf_path = self._get_pdf_path(pdf_name)
-        doc = None if rebuild else load_library_doc(pdf_path, self.lib_dir)
+        doc = None if rebuild else load_library_doc(pdf_path, self.docs_dir)
         if doc is None:
             index = PdfCorpusIndex([pdf_path], ocr_client=self.ocr_client, enable_ocr=self.enable_ocr)
             s1_filter = (
@@ -145,21 +160,29 @@ class StudioState:
                 if self.systemone_model.strip()
                 else None
             )
-            doc = build_library_draft(pdf_path, index=index, systemone_filter=s1_filter)
-            save_library_doc(doc, self.lib_dir)
+            doc = build_library_draft(
+                pdf_path,
+                index=index,
+                systemone_filter=s1_filter,
+                original_pdf_path=self.original_pdf_by_name.get(pdf_name) or None,
+            )
+            save_library_doc(doc, self.docs_dir, source_pdf_path=pdf_path)
 
         with fitz.open(pdf_path) as pdf_doc:
             page_sizes = [[round(p.rect.width, 2), round(p.rect.height, 2)] for p in pdf_doc]
 
         payload = doc.model_dump()
         payload["page_sizes"] = page_sizes
-        payload["json_path"] = str(library_json_path(pdf_path, self.lib_dir))
+        payload["json_path"] = str(library_json_path(pdf_path, self.docs_dir))
         return payload
 
     def save_doc(self, doc: SourceLibraryDoc) -> dict:
-        if doc.source_pdf in self.pdf_by_name:
-            doc.pdf_path = str(self.pdf_by_name[doc.source_pdf])
-        out_path = save_library_doc(doc, self.lib_dir)
+        source_pdf = self.pdf_by_name.get(doc.source_pdf)
+        if source_pdf is not None:
+            doc.pdf_path = str(source_pdf)
+        if not doc.original_pdf_path:
+            doc.original_pdf_path = self.original_pdf_by_name.get(doc.source_pdf, "")
+        out_path = save_library_doc(doc, self.docs_dir, source_pdf_path=source_pdf)
         return {
             "ok": True,
             "json_path": str(out_path),
@@ -351,7 +374,7 @@ def create_studio_app(state: StudioState) -> FastAPI:
 
 def run_studio_server(
     pdf_paths: Sequence[str | Path],
-    lib_dir: str | Path = DEFAULT_LIB_DIR,
+    lib_dir: str | Path | None = None,
     host: str = "127.0.0.1",
     port: int = 8765,
     open_browser: bool = True,
@@ -364,6 +387,7 @@ def run_studio_server(
     systemone_threshold: float = 0.5,
     ocr_client: YomitokuOcrClient | None = None,
     enable_ocr: bool = True,
+    cache_dir: str | Path | None = None,
 ) -> None:
     state = StudioState(
         pdf_paths=pdf_paths,
@@ -377,10 +401,11 @@ def run_studio_server(
         systemone_threshold=systemone_threshold,
         ocr_client=ocr_client,
         enable_ocr=enable_ocr,
+        cache_dir=cache_dir,
     )
     url = f"http://{host}:{port}"
     print(f"markval studio running at {url}")
-    print(f"  Library directory: {state.lib_dir}")
+    print(f"  Docs cache dir   : {state.docs_dir}")
     print(f"  Registered PDFs  : {len(state.pdf_by_name)} ({', '.join(sorted(state.pdf_by_name))})")
     print("Press Ctrl+C to stop.")
     if open_browser:

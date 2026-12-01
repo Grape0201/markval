@@ -12,9 +12,10 @@ import typer
 from .excel_table import read_evidence_table, write_evidence_table
 from .highlighter import render_all_deliverables
 from .library import (
-    DEFAULT_LIB_DIR,
     build_library_draft,
+    ensure_cached_libraries,
     filter_library_doc,
+    list_cached_pdfs,
     load_all_libraries,
     load_library_doc,
     save_library_doc,
@@ -31,6 +32,7 @@ from .models import (
     ColorGroup,
     EvidenceRow,
     SheetInputCell,
+    SourceLibraryDoc,
 )
 from .pdf_search import PdfCorpusIndex
 from .progress import configure_logging, log_step, progress_task
@@ -62,9 +64,20 @@ ColorOpt = Annotated[
     ),
 ]
 JsonOpt = Annotated[bool, typer.Option("--json", help="Output as JSON")]
+CacheDirOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--cache-dir",
+        envvar="MARKVAL_CACHE_DIR",
+        help="Root cache directory for PDFs, libraries, and OCR (default: ~/.cache/markval)",
+    ),
+]
 LibDirOpt = Annotated[
-    str,
-    typer.Option("--lib-dir", help="Directory for per-literature JSON files"),
+    str | None,
+    typer.Option(
+        "--lib-dir",
+        help="Override directory for per-literature docs (defaults to <cache-dir>/docs)",
+    ),
 ]
 ApiKeyOpt = Annotated[
     str | None,
@@ -132,15 +145,19 @@ def _build_ocr_client(
     ocr_dpi: int | None,
     ocr_concurrency: int,
     ocr_cache_dir: str | None,
+    cache_dir: str | None = None,
 ) -> YomitokuOcrClient | None:
     if not ocr:
         return None
+    effective_ocr_cache = ocr_cache_dir
+    if effective_ocr_cache is None and cache_dir is not None:
+        effective_ocr_cache = str(Path(cache_dir).expanduser() / "ocr")
     return YomitokuOcrClient(
         base_url=ocr_base_url,
         api_key=ocr_api_key,
         dpi=ocr_dpi,
         concurrency=ocr_concurrency,
-        cache_dir=ocr_cache_dir,
+        cache_dir=effective_ocr_cache,
     )
 
 
@@ -203,9 +220,19 @@ def _extract_target_cells(
     raise typer.Exit(code=1)
 
 
-def _resolve_source_pdfs(rows: list[EvidenceRow], explicit_pdfs: list[str], search_dir: Path) -> list[Path]:
+def _resolve_source_pdfs(
+    rows: list[EvidenceRow],
+    explicit_pdfs: list[str],
+    search_dir: Path,
+    *,
+    cache_dir: str | None = None,
+    lib_dir: str | None = None,
+) -> list[Path]:
     found: list[Path] = [Path(p).resolve() for p in explicit_pdfs]
     known_names = {p.name for p in found}
+    cached_by_name = {
+        p.name: p for p in list_cached_pdfs(lib_dir=lib_dir, cache_dir=cache_dir)
+    }
     for r in rows:
         if r.source_pdf and r.source_pdf not in known_names:
             for base in (search_dir, Path.cwd()):
@@ -214,7 +241,63 @@ def _resolve_source_pdfs(rows: list[EvidenceRow], explicit_pdfs: list[str], sear
                     found.append(cand)
                     known_names.add(cand.name)
                     break
+            else:
+                cached = cached_by_name.get(r.source_pdf)
+                if cached is not None and cached.exists():
+                    found.append(cached)
+                    known_names.add(cached.name)
     return found
+
+
+def _resolve_input_pdfs(
+    pdfs: list[str] | None,
+    *,
+    cache_dir: str | None = None,
+    lib_dir: str | None = None,
+    fallback_cwd: bool = False,
+) -> list[Path]:
+    if pdfs:
+        resolved: list[Path] = []
+        for raw in pdfs:
+            p = Path(raw).resolve()
+            if not p.is_file():
+                typer.echo(f"Error: PDF not found: {raw}", err=True)
+                raise typer.Exit(code=1)
+            resolved.append(p)
+        return resolved
+
+    cached = list_cached_pdfs(lib_dir=lib_dir, cache_dir=cache_dir)
+    if cached:
+        return cached
+
+    if fallback_cwd:
+        cwd_pdfs = sorted(
+            p.resolve()
+            for p in Path.cwd().glob("*.pdf")
+            if not p.name.startswith(("1_marked_", "2_marked_"))
+        )
+        if cwd_pdfs:
+            return cwd_pdfs
+
+    typer.echo(
+        "No reference PDFs specified and none found in cache. Pass PDF paths explicitly.",
+        err=True,
+    )
+    raise typer.Exit(code=1)
+
+
+def _load_libraries_for_pdfs(
+    pdf_paths: list[Path],
+    *,
+    cache_dir: str | None = None,
+    lib_dir: str | None = None,
+) -> dict[str, SourceLibraryDoc]:
+    libs = load_all_libraries(lib_dir=lib_dir, cache_dir=cache_dir)
+    for p in pdf_paths:
+        doc = load_library_doc(p, lib_dir=lib_dir, cache_dir=cache_dir)
+        if doc is not None:
+            libs[p.name] = doc
+    return libs
 
 
 @app.command()
@@ -254,9 +337,10 @@ def inspect(
 @app.command()
 def candidates(
     xlsx: Annotated[str, typer.Argument()],
-    pdfs: Annotated[list[str], typer.Argument()],
+    pdfs: Annotated[list[str] | None, typer.Argument(help="Reference PDFs (defaults to cached PDFs)")] = None,
     top_k: Annotated[int, typer.Option("--top-k")] = 5,
-    lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
+    cache_dir: CacheDirOpt = None,
+    lib_dir: LibDirOpt = None,
     color: ColorOpt = None,
     ocr: OcrOpt = True,
     ocr_base_url: OcrBaseUrlOpt = None,
@@ -273,6 +357,7 @@ def candidates(
         color=color,
         json_out=json_out,
     )
+    resolved_pdfs = _resolve_input_pdfs(pdfs, cache_dir=cache_dir, lib_dir=lib_dir)
     ocr_client = _build_ocr_client(
         ocr=ocr,
         ocr_base_url=ocr_base_url,
@@ -280,10 +365,11 @@ def candidates(
         ocr_dpi=ocr_dpi,
         ocr_concurrency=ocr_concurrency,
         ocr_cache_dir=ocr_cache_dir,
+        cache_dir=cache_dir,
     )
-    log_step(f"Indexing {len(pdfs)} PDF(s)...")
-    libs = load_all_libraries(lib_dir)
-    index = PdfCorpusIndex(list(pdfs), libraries=libs, ocr_client=ocr_client, enable_ocr=ocr)
+    log_step(f"Indexing {len(resolved_pdfs)} PDF(s)...")
+    libs = _load_libraries_for_pdfs(resolved_pdfs, cache_dir=cache_dir, lib_dir=lib_dir)
+    index = PdfCorpusIndex(resolved_pdfs, libraries=libs, ocr_client=ocr_client, enable_ocr=ocr)
     log_step(f"Searching candidates for {len(cells)} cell(s)...")
     payload = []
     with progress_task("Searching candidates", total=len(cells)) as task:
@@ -310,10 +396,12 @@ def candidates(
 
 @app.command()
 def search(
-    pdfs: Annotated[list[str], typer.Argument()],
+    pdfs: Annotated[list[str] | None, typer.Argument(help="Reference PDFs (defaults to cached PDFs)")] = None,
     query: Annotated[str, typer.Option("-q", "--query")] = "",
     value: Annotated[float | None, typer.Option("-v", "--value")] = None,
     top_k: Annotated[int, typer.Option("--top-k")] = 8,
+    cache_dir: CacheDirOpt = None,
+    lib_dir: LibDirOpt = None,
     ocr: OcrOpt = True,
     ocr_base_url: OcrBaseUrlOpt = None,
     ocr_api_key: OcrApiKeyOpt = None,
@@ -323,6 +411,7 @@ def search(
     json_out: JsonOpt = False,
 ) -> None:
     """Search source PDFs by nuclide/keyword and/or numeric value."""
+    resolved_pdfs = _resolve_input_pdfs(pdfs, cache_dir=cache_dir, lib_dir=lib_dir)
     ocr_client = _build_ocr_client(
         ocr=ocr,
         ocr_base_url=ocr_base_url,
@@ -330,9 +419,10 @@ def search(
         ocr_dpi=ocr_dpi,
         ocr_concurrency=ocr_concurrency,
         ocr_cache_dir=ocr_cache_dir,
+        cache_dir=cache_dir,
     )
-    log_step(f"Indexing {len(pdfs)} PDF(s)...")
-    index = PdfCorpusIndex(list(pdfs), ocr_client=ocr_client, enable_ocr=ocr)
+    log_step(f"Indexing {len(resolved_pdfs)} PDF(s)...")
+    index = PdfCorpusIndex(resolved_pdfs, ocr_client=ocr_client, enable_ocr=ocr)
     log_step("Searching indexed pages...")
     cands = index.search_query(query=query, value=value, max_results=top_k)
     if json_out:
@@ -348,10 +438,11 @@ def search(
 @app.command("write-table")
 def write_table(
     xlsx: Annotated[str, typer.Argument()],
-    pdfs: Annotated[list[str], typer.Argument()],
+    pdfs: Annotated[list[str] | None, typer.Argument(help="Reference PDFs (defaults to cached PDFs)")] = None,
     decisions_json: Annotated[str | None, typer.Option("-d", "--decisions-json", help="JSON file with agent overrides")] = None,
     out_table: Annotated[str, typer.Option("-o", "--out-table")] = "output/3_evidence_table.xlsx",
-    lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
+    cache_dir: CacheDirOpt = None,
+    lib_dir: LibDirOpt = None,
     color: ColorOpt = None,
     ocr: OcrOpt = True,
     ocr_base_url: OcrBaseUrlOpt = None,
@@ -366,6 +457,7 @@ def write_table(
         xlsx,
         color=color,
     )
+    resolved_pdfs = _resolve_input_pdfs(pdfs, cache_dir=cache_dir, lib_dir=lib_dir)
     ocr_client = _build_ocr_client(
         ocr=ocr,
         ocr_base_url=ocr_base_url,
@@ -373,10 +465,11 @@ def write_table(
         ocr_dpi=ocr_dpi,
         ocr_concurrency=ocr_concurrency,
         ocr_cache_dir=ocr_cache_dir,
+        cache_dir=cache_dir,
     )
-    log_step(f"Indexing {len(pdfs)} PDF(s)...")
-    libs = load_all_libraries(lib_dir)
-    index = PdfCorpusIndex(list(pdfs), libraries=libs, ocr_client=ocr_client, enable_ocr=ocr)
+    log_step(f"Indexing {len(resolved_pdfs)} PDF(s)...")
+    libs = _load_libraries_for_pdfs(resolved_pdfs, cache_dir=cache_dir, lib_dir=lib_dir)
+    index = PdfCorpusIndex(resolved_pdfs, libraries=libs, ocr_client=ocr_client, enable_ocr=ocr)
     log_step(f"Matching {len(cells)} cell(s) deterministically...")
     base_rows: dict[str, EvidenceRow] = {}
     with progress_task("Finding candidates", total=len(cells)) as task:
@@ -420,10 +513,104 @@ def write_table(
         )
 
 
+def _run_match(
+    *,
+    xlsx: str,
+    pdfs: list[str] | None,
+    out_dir: str,
+    model: str,
+    base_url: str,
+    api_key: str | None,
+    systemone_model: str,
+    systemone_base_url: str,
+    systemone_api_key: str | None,
+    concurrency: int,
+    top_k: int,
+    cache_dir: str | None,
+    lib_dir: str | None,
+    color: str | None,
+    ocr: bool,
+    ocr_base_url: str | None,
+    ocr_api_key: str | None,
+    ocr_dpi: int | None,
+    ocr_concurrency: int,
+    ocr_cache_dir: str | None,
+) -> list[Path]:
+    try:
+        resolved_key = resolve_api_key(api_key)
+    except MissingApiKeyError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    resolved_pdfs = _resolve_input_pdfs(pdfs, cache_dir=cache_dir, lib_dir=lib_dir)
+
+    log_step(f"Extracting target cells from {xlsx}...")
+    cells = _extract_target_cells(
+        xlsx,
+        color=color,
+    )
+    if cells:
+        log_step(f"Extracting workbook context for {len(cells)} cell(s) with {model}...")
+        sheet_dump = dump_workbook_context(xlsx, cells)
+        cells = extract_context_with_llm(
+            sheet_dump,
+            cells,
+            model=model,
+            base_url=base_url,
+            api_key=resolved_key,
+        )
+    ocr_client = _build_ocr_client(
+        ocr=ocr,
+        ocr_base_url=ocr_base_url,
+        ocr_api_key=ocr_api_key,
+        ocr_dpi=ocr_dpi,
+        ocr_concurrency=ocr_concurrency,
+        ocr_cache_dir=ocr_cache_dir,
+        cache_dir=cache_dir,
+    )
+    s1_filter = (
+        SystemOneFilter(
+            model=systemone_model.strip(),
+            base_url=systemone_base_url,
+            api_key=systemone_api_key,
+            concurrency=concurrency,
+        )
+        if systemone_model.strip()
+        else None
+    )
+    log_step(f"Syncing {len(resolved_pdfs)} PDF(s) and libraries with cache...")
+    cached_pdfs, _libs, index = ensure_cached_libraries(
+        resolved_pdfs,
+        cache_dir=cache_dir,
+        lib_dir=lib_dir,
+        systemone_filter=s1_filter,
+        ocr_client=ocr_client,
+        enable_ocr=ocr,
+    )
+    log_step(f"Searching candidates for {len(cells)} cell(s)...")
+    pairs = [(cell, index.find_candidates_for_cell(cell, max_results=top_k)) for cell in cells]
+    log_step(f"Matching {len(pairs)} cell(s) with System One ({systemone_model})...")
+    rows = match_cells_with_systemone(
+        pairs,
+        model=systemone_model,
+        base_url=systemone_base_url,
+        api_key=systemone_api_key,
+        concurrency=concurrency,
+    )
+    table_path = write_evidence_table(rows, Path(out_dir) / "3_evidence_table.xlsx")
+    print(f"Matched {len(rows)} items with System One '{systemone_model}' -> {table_path}")
+    for r in rows:
+        print(
+            f"  {r.item_id}\t[{r.status}]\t{r.item_label} ({r.sheet_value}) -> "
+            f"{r.source_pdf} p.{r.pdf_page} [{r.anchor_text}: {r.source_value_text}] {r.notes}"
+        )
+    return cached_pdfs
+
+
 @app.command()
 def match(
     xlsx: Annotated[str, typer.Argument()],
-    pdfs: Annotated[list[str], typer.Argument()],
+    pdfs: Annotated[list[str] | None, typer.Argument(help="Reference PDFs (defaults to cached PDFs)")] = None,
     out_dir: Annotated[str, typer.Option("-o", "--out-dir")] = "output",
     model: Annotated[str, typer.Option("--model")] = DEFAULT_MODEL,
     base_url: Annotated[str, typer.Option("--base-url", help="OpenAI-compatible API base URL")] = DEFAULT_BASE_URL,
@@ -450,7 +637,8 @@ def match(
         typer.Option("--concurrency", help="Parallel /v1/systemone requests"),
     ] = 4,
     top_k: Annotated[int, typer.Option("--top-k")] = 5,
-    lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
+    cache_dir: CacheDirOpt = None,
+    lib_dir: LibDirOpt = None,
     color: ColorOpt = None,
     ocr: OcrOpt = True,
     ocr_base_url: OcrBaseUrlOpt = None,
@@ -460,28 +648,21 @@ def match(
     ocr_cache_dir: OcrCacheDirOpt = None,
 ) -> None:
     """Extract sheet context & match against PDFs via System One -> 3_evidence_table.xlsx."""
-    try:
-        resolved_key = resolve_api_key(api_key)
-    except MissingApiKeyError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-
-    log_step(f"Extracting target cells from {xlsx}...")
-    cells = _extract_target_cells(
-        xlsx,
+    _run_match(
+        xlsx=xlsx,
+        pdfs=pdfs,
+        out_dir=out_dir,
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+        systemone_model=systemone_model,
+        systemone_base_url=systemone_base_url,
+        systemone_api_key=systemone_api_key,
+        concurrency=concurrency,
+        top_k=top_k,
+        cache_dir=cache_dir,
+        lib_dir=lib_dir,
         color=color,
-    )
-    if cells:
-        log_step(f"Extracting workbook context for {len(cells)} cell(s) with {model}...")
-        sheet_dump = dump_workbook_context(xlsx, cells)
-        cells = extract_context_with_llm(
-            sheet_dump,
-            cells,
-            model=model,
-            base_url=base_url,
-            api_key=resolved_key,
-        )
-    ocr_client = _build_ocr_client(
         ocr=ocr,
         ocr_base_url=ocr_base_url,
         ocr_api_key=ocr_api_key,
@@ -489,35 +670,17 @@ def match(
         ocr_concurrency=ocr_concurrency,
         ocr_cache_dir=ocr_cache_dir,
     )
-    log_step(f"Indexing {len(pdfs)} PDF(s)...")
-    libs = load_all_libraries(lib_dir)
-    index = PdfCorpusIndex(list(pdfs), libraries=libs, ocr_client=ocr_client, enable_ocr=ocr)
-    log_step(f"Searching candidates for {len(cells)} cell(s)...")
-    pairs = [(cell, index.find_candidates_for_cell(cell, max_results=top_k)) for cell in cells]
-    log_step(f"Matching {len(pairs)} cell(s) with System One ({systemone_model})...")
-    rows = match_cells_with_systemone(
-        pairs,
-        model=systemone_model,
-        base_url=systemone_base_url,
-        api_key=systemone_api_key,
-        concurrency=concurrency,
-    )
-    table_path = write_evidence_table(rows, Path(out_dir) / "3_evidence_table.xlsx")
-    print(f"Matched {len(rows)} items with System One '{systemone_model}' -> {table_path}")
-    for r in rows:
-        print(
-            f"  {r.item_id}\t[{r.status}]\t{r.item_label} ({r.sheet_value}) -> "
-            f"{r.source_pdf} p.{r.pdf_page} [{r.anchor_text}: {r.source_value_text}] {r.notes}"
-        )
 
 
 @app.command()
 def render(
     xlsx: Annotated[str, typer.Argument()],
     table: Annotated[str, typer.Argument(help="Path to 3_evidence_table.xlsx (auto-generated or human-edited)")],
-    pdfs: Annotated[list[str] | None, typer.Argument(help="Optional explicit source PDF paths")] = None,
+    pdfs: Annotated[list[str] | None, typer.Argument(help="Optional explicit source PDF paths (defaults to cached PDFs)")] = None,
     out_dir: Annotated[str, typer.Option("-o", "--out-dir")] = "output",
     no_previews: Annotated[bool, typer.Option("--no-previews")] = False,
+    cache_dir: CacheDirOpt = None,
+    lib_dir: LibDirOpt = None,
     ocr: OcrOpt = True,
     ocr_base_url: OcrBaseUrlOpt = None,
     ocr_api_key: OcrApiKeyOpt = None,
@@ -528,7 +691,13 @@ def render(
     """Deterministically render marked sheet PDF & marked source PDFs from 3_evidence_table.xlsx."""
     rows = read_evidence_table(table)
     log_step(f"Rendering deliverables for {len(rows)} row(s) -> {out_dir}...")
-    src_pdfs = _resolve_source_pdfs(rows, pdfs or [], Path(xlsx).resolve().parent)
+    src_pdfs = _resolve_source_pdfs(
+        rows,
+        pdfs or [],
+        Path(xlsx).resolve().parent,
+        cache_dir=cache_dir,
+        lib_dir=lib_dir,
+    )
     ocr_client = _build_ocr_client(
         ocr=ocr,
         ocr_base_url=ocr_base_url,
@@ -536,6 +705,7 @@ def render(
         ocr_dpi=ocr_dpi,
         ocr_concurrency=ocr_concurrency,
         ocr_cache_dir=ocr_cache_dir,
+        cache_dir=cache_dir,
     )
     summary = render_all_deliverables(
         xlsx_path=xlsx,
@@ -562,7 +732,7 @@ def render(
 @app.command()
 def auto(
     xlsx: Annotated[str, typer.Argument()],
-    pdfs: Annotated[list[str], typer.Argument()],
+    pdfs: Annotated[list[str] | None, typer.Argument(help="Reference PDFs (defaults to cached PDFs)")] = None,
     out_dir: Annotated[str, typer.Option("-o", "--out-dir")] = "output",
     model: Annotated[str, typer.Option("--model")] = DEFAULT_MODEL,
     base_url: Annotated[str, typer.Option("--base-url", help="OpenAI-compatible API base URL")] = DEFAULT_BASE_URL,
@@ -589,7 +759,8 @@ def auto(
         typer.Option("--concurrency", help="Parallel /v1/systemone requests"),
     ] = 4,
     top_k: Annotated[int, typer.Option("--top-k")] = 5,
-    lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
+    cache_dir: CacheDirOpt = None,
+    lib_dir: LibDirOpt = None,
     color: ColorOpt = None,
     no_previews: Annotated[bool, typer.Option("--no-previews")] = False,
     ocr: OcrOpt = True,
@@ -600,7 +771,7 @@ def auto(
     ocr_cache_dir: OcrCacheDirOpt = None,
 ) -> None:
     """Run LLM context extraction, System One matching & PDF highlighter rendering end-to-end."""
-    match(
+    cached_pdfs = _run_match(
         xlsx=xlsx,
         pdfs=pdfs,
         out_dir=out_dir,
@@ -612,6 +783,7 @@ def auto(
         systemone_api_key=systemone_api_key,
         concurrency=concurrency,
         top_k=top_k,
+        cache_dir=cache_dir,
         lib_dir=lib_dir,
         color=color,
         ocr=ocr,
@@ -624,9 +796,11 @@ def auto(
     render(
         xlsx=xlsx,
         table=str(Path(out_dir) / "3_evidence_table.xlsx"),
-        pdfs=pdfs,
+        pdfs=[str(p) for p in cached_pdfs],
         out_dir=out_dir,
         no_previews=no_previews,
+        cache_dir=cache_dir,
+        lib_dir=lib_dir,
         ocr=ocr,
         ocr_base_url=ocr_base_url,
         ocr_api_key=ocr_api_key,
@@ -638,8 +812,9 @@ def auto(
 
 @app.command("build-library")
 def build_library(
-    pdfs: Annotated[list[str], typer.Argument(help="Reference PDFs to extract and filter")],
-    lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
+    pdfs: Annotated[list[str] | None, typer.Argument(help="Reference PDFs to extract and filter (defaults to cached PDFs)")] = None,
+    cache_dir: CacheDirOpt = None,
+    lib_dir: LibDirOpt = None,
     systemone_model: Annotated[
         str,
         typer.Option(
@@ -681,6 +856,7 @@ def build_library(
     ocr_cache_dir: OcrCacheDirOpt = None,
 ) -> None:
     """Build or clean per-literature library JSONs using a System One decision model."""
+    resolved_pdfs = _resolve_input_pdfs(pdfs, cache_dir=cache_dir, lib_dir=lib_dir)
     ocr_client = _build_ocr_client(
         ocr=ocr,
         ocr_base_url=ocr_base_url,
@@ -688,6 +864,7 @@ def build_library(
         ocr_dpi=ocr_dpi,
         ocr_concurrency=ocr_concurrency,
         ocr_cache_dir=ocr_cache_dir,
+        cache_dir=cache_dir,
     )
     s1_filter = (
         SystemOneFilter(
@@ -700,14 +877,9 @@ def build_library(
         if systemone_model.strip()
         else None
     )
-    for idx, pdf in enumerate(pdfs, start=1):
-        pdf_path = Path(pdf).resolve()
-        if not pdf_path.exists():
-            typer.echo(f"Error: PDF not found: {pdf}", err=True)
-            raise typer.Exit(code=1)
-
-        log_step(f"[{idx}/{len(pdfs)}] Processing {pdf_path.name}...")
-        existing = None if rebuild else load_library_doc(pdf_path, lib_dir=lib_dir)
+    for idx, pdf_path in enumerate(resolved_pdfs, start=1):
+        log_step(f"[{idx}/{len(resolved_pdfs)}] Processing {pdf_path.name}...")
+        existing = None if rebuild else load_library_doc(pdf_path, lib_dir=lib_dir, cache_dir=cache_dir)
         if existing is not None:
             before_count = len(existing.records)
             index = (
@@ -744,7 +916,12 @@ def build_library(
                 f"(-{reduction:.1f}%)"
             )
         else:
-            out_path = save_library_doc(doc, lib_dir=lib_dir)
+            out_path = save_library_doc(
+                doc,
+                lib_dir=lib_dir,
+                cache_dir=cache_dir,
+                source_pdf_path=pdf_path,
+            )
             print(
                 f"{pdf_path.name} ({mode}): {before_count} -> {after_count} records "
                 f"(-{reduction:.1f}%) -> {out_path}"
@@ -753,8 +930,9 @@ def build_library(
 
 @app.command()
 def studio(
-    pdfs: Annotated[list[str] | None, typer.Argument(help="Reference PDFs (defaults to *.pdf in current directory)")] = None,
-    lib_dir: LibDirOpt = str(DEFAULT_LIB_DIR),
+    pdfs: Annotated[list[str] | None, typer.Argument(help="Reference PDFs (defaults to cached PDFs or *.pdf in cwd)")] = None,
+    cache_dir: CacheDirOpt = None,
+    lib_dir: LibDirOpt = None,
     model: Annotated[str, typer.Option("--model", help="LLM model for BBox field suggestions")] = DEFAULT_MODEL,
     base_url: Annotated[str, typer.Option("--base-url", help="OpenAI-compatible API base URL")] = DEFAULT_BASE_URL,
     api_key: ApiKeyOpt = None,
@@ -789,16 +967,12 @@ def studio(
     ocr_cache_dir: OcrCacheDirOpt = None,
 ) -> None:
     """Launch local web GUI to curate, edit, and save per-literature JSON libraries."""
-    resolved_pdfs = list(pdfs or [])
-    if not resolved_pdfs:
-        resolved_pdfs = sorted(
-            str(p)
-            for p in Path.cwd().glob("*.pdf")
-            if not p.name.startswith(("1_marked_", "2_marked_"))
-        )
-    if not resolved_pdfs:
-        typer.echo("No reference PDFs found in current directory. Pass PDF paths explicitly.", err=True)
-        raise typer.Exit(code=1)
+    resolved_pdfs = _resolve_input_pdfs(
+        pdfs,
+        cache_dir=cache_dir,
+        lib_dir=lib_dir,
+        fallback_cwd=True,
+    )
     ocr_client = _build_ocr_client(
         ocr=ocr,
         ocr_base_url=ocr_base_url,
@@ -806,6 +980,7 @@ def studio(
         ocr_dpi=ocr_dpi,
         ocr_concurrency=ocr_concurrency,
         ocr_cache_dir=ocr_cache_dir,
+        cache_dir=cache_dir,
     )
     run_studio_server(
         pdf_paths=resolved_pdfs,
@@ -821,6 +996,7 @@ def studio(
         systemone_threshold=systemone_threshold,
         ocr_client=ocr_client,
         enable_ocr=ocr,
+        cache_dir=cache_dir,
     )
 
 

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -193,8 +195,17 @@ class SourceLibraryDoc(BaseModel):
     schema_version: int = 1
     source_pdf: str
     pdf_path: str = ""
+    original_pdf_path: str = ""
     pdf_sha256: str = ""
     total_pages: int = 0
     category: str = ""
     records: list[CuratedRecord] = Field(default_factory=list)
+
+
+def default_cache_dir() -> Path:
+    """Resolve the root markval cache directory from MARKVAL_CACHE_DIR or ~/.cache/markval."""
+    env_dir = (os.environ.get("MARKVAL_CACHE_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".cache" / "markval"
 

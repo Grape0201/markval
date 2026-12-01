@@ -18,6 +18,7 @@ import pymupdf as fitz
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field
 
+from .models import default_cache_dir
 from .progress import progress_task
 
 load_dotenv()
@@ -90,7 +91,7 @@ def default_ocr_cache_dir() -> Path:
     env_dir = (os.environ.get("MARKVAL_OCR_CACHE_DIR") or "").strip()
     if env_dir:
         return Path(env_dir).expanduser()
-    return Path.home() / ".cache" / "markval" / "ocr"
+    return default_cache_dir() / "ocr"
 
 
 def resolve_ocr_base_url(base_url: str | None = None) -> str:

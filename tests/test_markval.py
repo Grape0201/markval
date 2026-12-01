@@ -15,6 +15,9 @@ from markval.excel_table import read_evidence_table, write_evidence_table
 from markval.highlighter import render_all_deliverables
 from markval.library import (
     build_library_draft,
+    cached_pdf_path,
+    library_json_path,
+    list_cached_pdfs,
     load_all_libraries,
     load_library_doc,
     save_library_doc,
@@ -236,10 +239,16 @@ def test_curated_library_and_studio_server(tmp_path: Path) -> None:
 
     assert load_library_doc(suryo_pdf, lib_dir=lib_dir) is None
     draft = build_library_draft(suryo_pdf)
-    save_library_doc(draft, lib_dir=lib_dir)
+    saved_json = save_library_doc(draft, lib_dir=lib_dir)
     doc = load_library_doc(suryo_pdf, lib_dir=lib_dir)
     assert doc is not None
-    assert (lib_dir / "suryo_sample.json").exists()
+    expected_json = library_json_path(suryo_pdf, lib_dir=lib_dir)
+    expected_pdf = cached_pdf_path(suryo_pdf, lib_dir=lib_dir)
+    assert saved_json == expected_json
+    assert expected_json.exists()
+    assert expected_pdf.exists()
+    assert Path(doc.pdf_path).resolve() == expected_pdf.resolve()
+    assert Path(doc.original_pdf_path).resolve() == suryo_pdf.resolve()
 
     doc.records.insert(
         0,
@@ -1367,3 +1376,212 @@ def test_cli_single_color_option_and_ambiguous_prompting(
     extracted_section = tty_out.split("Extracted 1 data-only numeric cells", 1)[1]
     assert "Sheet!A2" in extracted_section
     assert "Sheet!A1" not in extracted_section
+
+
+def test_unified_cache_copies_pdf_isolates_hashes_and_integrates_ocr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from markval.models import SourceLibraryDoc
+    from markval.yomitoku_ocr import default_ocr_cache_dir
+
+    cache_root = tmp_path / "markval_cache"
+    monkeypatch.setenv("MARKVAL_CACHE_DIR", str(cache_root))
+    monkeypatch.delenv("MARKVAL_OCR_CACHE_DIR", raising=False)
+    assert default_ocr_cache_dir() == cache_root / "ocr"
+
+    monkeypatch.setenv("MARKVAL_OCR_CACHE_DIR", str(tmp_path / "custom_ocr"))
+    assert default_ocr_cache_dir() == tmp_path / "custom_ocr"
+
+    # Two distinct PDFs sharing the same filename must not collide in docs/<stem>_<sha8>/
+    dir_v1 = tmp_path / "v1"
+    dir_v2 = tmp_path / "v2"
+    dir_v1.mkdir()
+    dir_v2.mkdir()
+    pdf_v1 = _make_sample_p107_pdf(dir_v1 / "spec.pdf")
+    pdf_v2 = _make_sample_suryo_pdf(dir_v2 / "spec.pdf")
+
+    save_library_doc(build_library_draft(pdf_v1), cache_dir=cache_root)
+    save_library_doc(build_library_draft(pdf_v2), cache_dir=cache_root)
+
+    json_v1 = library_json_path(pdf_v1, cache_dir=cache_root)
+    json_v2 = library_json_path(pdf_v2, cache_dir=cache_root)
+    cached_v1 = cached_pdf_path(pdf_v1, cache_dir=cache_root)
+    cached_v2 = cached_pdf_path(pdf_v2, cache_dir=cache_root)
+
+    assert json_v1 != json_v2
+    assert json_v1.parent.parent == cache_root / "docs"
+    assert cached_v1.exists() and cached_v2.exists()
+
+    loaded_v1 = load_library_doc(pdf_v1, cache_dir=cache_root)
+    loaded_v2 = load_library_doc(pdf_v2, cache_dir=cache_root)
+    assert loaded_v1 is not None and loaded_v2 is not None
+    assert loaded_v1.pdf_sha256 != loaded_v2.pdf_sha256
+    assert Path(loaded_v1.pdf_path).resolve() == cached_v1.resolve()
+    assert Path(loaded_v2.pdf_path).resolve() == cached_v2.resolve()
+
+    # Legacy flat <stem>.json fallback still loads cleanly
+    legacy_dir = tmp_path / "legacy_lib"
+    legacy_dir.mkdir()
+    legacy_doc = SourceLibraryDoc(source_pdf="legacy.pdf", total_pages=1, records=[])
+    (legacy_dir / "legacy.json").write_text(legacy_doc.model_dump_json(), encoding="utf-8")
+    loaded_legacy = load_library_doc("legacy.pdf", lib_dir=legacy_dir)
+    assert loaded_legacy is not None and loaded_legacy.source_pdf == "legacy.pdf"
+
+
+def test_auto_and_match_save_cache_preserve_verified_and_support_omitted_pdfs(
+    tmp_path: Path,
+    sample_p107_pdf: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import markval.cli as cli_mod
+    from markval.highlighter import RenderSummary
+    from markval.systemone import LineContextItem
+
+    cache_root = tmp_path / "cache"
+    src_pdf = tmp_path / "source_inputs" / "p107_ref.pdf"
+    src_pdf.parent.mkdir(parents=True)
+    src_pdf.write_bytes(sample_p107_pdf.read_bytes())
+
+    calc_xlsx = tmp_path / "calc.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws["A1"] = "核種"
+    ws["B1"] = "半減期"
+    ws["A2"] = "Co-60"
+    ws["B2"] = 5.2713
+    wb.save(calc_xlsx)
+
+    # Mock LLM context extraction, SystemOneFilter/Matcher, and LibreOffice rendering
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(cli_mod, "extract_context_with_llm", lambda _dump, cells, **_kw: cells)
+
+    filter_calls: list[int] = []
+
+    class _FakeFilter:
+        def __init__(self, **_kw: object) -> None:
+            pass
+
+        def filter_keys(self, items: list[LineContextItem]) -> set[tuple[int, int]]:
+            filter_calls.append(len(items))
+            # Drop the header/page-number line (target_line == "52") to verify filtering runs
+            kept: set[tuple[int, int]] = set()
+            for it in items:
+                if "Co-" in it.target_line or "Cs-137" in it.target_line:
+                    kept.add(it.key)
+            return kept
+
+    monkeypatch.setattr(cli_mod, "SystemOneFilter", _FakeFilter)
+    monkeypatch.setattr(
+        cli_mod,
+        "match_cells_with_systemone",
+        lambda pairs, **_kw: [deterministic_fallback_row(c, cands) for c, cands in pairs],
+    )
+
+    rendered_sources: list[list[Path]] = []
+
+    def _fake_render_all(
+        *,
+        xlsx_path: str | Path,
+        rows: list[EvidenceRow],
+        source_pdfs: list[Path],
+        out_dir: str | Path,
+        **_kw: object,
+    ) -> RenderSummary:
+        rendered_sources.append(list(source_pdfs))
+        return RenderSummary(marked_sheet_pdf=Path(out_dir) / "1_marked_calc.pdf")
+
+    monkeypatch.setattr(cli_mod, "render_all_deliverables", _fake_render_all)
+
+    # 1. Initial `auto` run with explicit PDF: copies PDF + saves filtered library.json
+    out_dir_1 = tmp_path / "out1"
+    cli_mod.auto(
+        xlsx=str(calc_xlsx),
+        pdfs=[str(src_pdf)],
+        out_dir=str(out_dir_1),
+        cache_dir=str(cache_root),
+        ocr=False,
+    )
+    assert len(filter_calls) == 1
+    cached_pdf = cached_pdf_path(src_pdf, cache_dir=cache_root)
+    cached_json = library_json_path(src_pdf, cache_dir=cache_root)
+    assert cached_pdf.exists()
+    assert cached_json.exists()
+
+    saved_doc = load_library_doc(src_pdf, cache_dir=cache_root)
+    assert saved_doc is not None
+    assert Path(saved_doc.pdf_path).resolve() == cached_pdf.resolve()
+    assert Path(saved_doc.original_pdf_path).resolve() == src_pdf.resolve()
+    # Page number "52" was filtered out by SystemOneFilter while nuclide lines were kept
+    assert all(r.source_token != "52" for r in saved_doc.records)
+    assert any(r.anchor_text == "Co-60" for r in saved_doc.records)
+    assert rendered_sources[-1] == [cached_pdf.resolve()]
+
+    # 2. Add a curated/verified record, remove the original input PDF, and run `auto` with pdfs omitted
+    saved_doc.records.insert(
+        0,
+        CuratedRecord(
+            id="rec_verified_custom",
+            pdf_page=1,
+            anchor_text="Co-60",
+            quantity="半減期",
+            source_token="5.2713",
+            numeric_value=5.2713,
+            unit="y",
+            notes="確定済みカスタム注記",
+            origin="human",
+            verified=True,
+        ),
+    )
+    save_library_doc(saved_doc, cache_dir=cache_root)
+    src_pdf.unlink()  # Original PDF gone; cache copy must remain usable
+
+    assert list_cached_pdfs(cache_dir=cache_root) == [cached_pdf.resolve()]
+
+    out_dir_2 = tmp_path / "out2"
+    cli_mod.auto(
+        xlsx=str(calc_xlsx),
+        pdfs=None,
+        out_dir=str(out_dir_2),
+        cache_dir=str(cache_root),
+        ocr=False,
+    )
+    # SystemOneFilter should NOT re-run on already-cached library, preserving curated edits
+    assert len(filter_calls) == 1
+    reloaded = load_library_doc("p107_ref.pdf", cache_dir=cache_root)
+    assert reloaded is not None
+    assert any(r.id == "rec_verified_custom" and r.verified for r in reloaded.records)
+    rows_2 = read_evidence_table(out_dir_2 / "3_evidence_table.xlsx")
+    assert rows_2[0].source_pdf == "p107_ref.pdf"
+    assert rendered_sources[-1] == [cached_pdf.resolve()]
+
+    # 3. `render` and `write-table` with omitted pdfs also resolve from cache
+    out_table = tmp_path / "3_det.xlsx"
+    cli_mod.write_table(
+        xlsx=str(calc_xlsx),
+        pdfs=None,
+        out_table=str(out_table),
+        cache_dir=str(cache_root),
+        ocr=False,
+    )
+    assert read_evidence_table(out_table)[0].source_pdf == "p107_ref.pdf"
+
+    cli_mod.render(
+        xlsx=str(calc_xlsx),
+        table=str(out_table),
+        pdfs=None,
+        out_dir=str(tmp_path / "out3"),
+        cache_dir=str(cache_root),
+        ocr=False,
+    )
+    assert rendered_sources[-1] == [cached_pdf.resolve()]
+
+    # 4. `build-library` with omitted pdfs runs over cached PDFs
+    cli_mod.build_library(
+        pdfs=None,
+        cache_dir=str(cache_root),
+        dry_run=True,
+        ocr=False,
+    )
+
