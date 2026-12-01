@@ -58,6 +58,7 @@ class StudioState:
         api_key: str | None = None,
         systemone_model: str = DEFAULT_SYSTEMONE_MODEL,
         systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+        systemone_api_key: str | None = None,
         systemone_threshold: float = 0.5,
         ocr_client: YomitokuOcrClient | None = None,
         enable_ocr: bool = True,
@@ -69,6 +70,7 @@ class StudioState:
         self.api_key = api_key
         self.systemone_model = systemone_model
         self.systemone_base_url = systemone_base_url
+        self.systemone_api_key = systemone_api_key
         self.systemone_threshold = systemone_threshold
         self.enable_ocr = enable_ocr
         self.ocr_client = ocr_client if ocr_client is not None else (YomitokuOcrClient() if enable_ocr else None)
@@ -126,6 +128,7 @@ class StudioState:
                 pdf_path,
                 systemone_model=self.systemone_model or None,
                 systemone_base_url=self.systemone_base_url,
+                systemone_api_key=self.systemone_api_key,
                 systemone_threshold=self.systemone_threshold,
                 ocr_client=self.ocr_client,
                 enable_ocr=self.enable_ocr,
@@ -138,6 +141,7 @@ class StudioState:
                 auto_create=True,
                 systemone_model=self.systemone_model or None,
                 systemone_base_url=self.systemone_base_url,
+                systemone_api_key=self.systemone_api_key,
                 systemone_threshold=self.systemone_threshold,
                 ocr_client=self.ocr_client,
                 enable_ocr=self.enable_ocr,
@@ -389,6 +393,7 @@ def run_studio_server(
     api_key: str | None = None,
     systemone_model: str = DEFAULT_SYSTEMONE_MODEL,
     systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+    systemone_api_key: str | None = None,
     systemone_threshold: float = 0.5,
     ocr_client: YomitokuOcrClient | None = None,
     enable_ocr: bool = True,
@@ -401,6 +406,7 @@ def run_studio_server(
         api_key=api_key,
         systemone_model=systemone_model,
         systemone_base_url=systemone_base_url,
+        systemone_api_key=systemone_api_key,
         systemone_threshold=systemone_threshold,
         ocr_client=ocr_client,
         enable_ocr=enable_ocr,

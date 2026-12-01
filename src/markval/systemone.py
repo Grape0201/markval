@@ -70,6 +70,19 @@ class LineContextItem:
         return "\n".join(lines)
 
 
+def resolve_systemone_api_key(api_key: str | None = None) -> str:
+    """Resolve System One API key from explicit argument or MARKVAL_SYSTEMONE_API_KEY."""
+    if api_key is not None:
+        return api_key.strip()
+    return os.environ.get("MARKVAL_SYSTEMONE_API_KEY", "").strip()
+
+
+def _build_systemone_headers(api_key: str) -> dict[str, str]:
+    if not api_key:
+        return {}
+    return {"Authorization": f"Bearer {api_key}"}
+
+
 def _build_systemone_endpoint(base_url: str) -> str:
     cleaned = base_url.rstrip("/")
     if cleaned.endswith("/v1"):
@@ -84,6 +97,7 @@ class SystemOneFilter:
         self,
         model: str,
         base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+        api_key: str | None = None,
         threshold: float = 0.5,
         timeout: float = 30.0,
         concurrency: int = 4,
@@ -91,6 +105,7 @@ class SystemOneFilter:
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
+        self.api_key = resolve_systemone_api_key(api_key)
         self.threshold = threshold
         self.timeout = timeout
         self.concurrency = max(1, concurrency)
@@ -107,7 +122,11 @@ class SystemOneFilter:
             "questions": _KEEP_QUESTION,
         }
         try:
-            resp = client.post(self._endpoint(), json=payload)
+            resp = client.post(
+                self._endpoint(),
+                json=payload,
+                headers=_build_systemone_headers(self.api_key),
+            )
             resp.raise_for_status()
             data = resp.json()
             ans = data.get("answers", {}).get("keep_record", {})
@@ -208,6 +227,7 @@ class SystemOneMatcher:
         self,
         model: str,
         base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+        api_key: str | None = None,
         ok_threshold: float = 0.8,
         warn_threshold: float = 0.5,
         timeout: float = 30.0,
@@ -216,6 +236,7 @@ class SystemOneMatcher:
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
+        self.api_key = resolve_systemone_api_key(api_key)
         self.ok_threshold = ok_threshold
         self.warn_threshold = warn_threshold
         self.timeout = timeout
@@ -249,7 +270,11 @@ class SystemOneMatcher:
             "questions": _build_candidate_question(cands),
         }
         try:
-            resp = client.post(self._endpoint(), json=payload)
+            resp = client.post(
+                self._endpoint(),
+                json=payload,
+                headers=_build_systemone_headers(self.api_key),
+            )
             resp.raise_for_status()
             data = resp.json()
             ans = data.get("answers", {}).get("candidate", {})
@@ -336,6 +361,7 @@ def match_cells_with_systemone(
     cell_candidates: Sequence[tuple[SheetInputCell, list[PdfCandidate]]],
     model: str = DEFAULT_SYSTEMONE_MODEL or "kev:latest",
     base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+    api_key: str | None = None,
     ok_threshold: float = 0.8,
     warn_threshold: float = 0.5,
     concurrency: int = 4,
@@ -345,6 +371,7 @@ def match_cells_with_systemone(
     matcher = SystemOneMatcher(
         model=model,
         base_url=base_url,
+        api_key=api_key,
         ok_threshold=ok_threshold,
         warn_threshold=warn_threshold,
         concurrency=concurrency,

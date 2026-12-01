@@ -9,7 +9,7 @@ Pi や OpenCode などの軽量ハーネスからの **Agent Skill 実行** と�
 - Python 3.12 以上（`uv` 推奨）
 - LibreOffice（`soffice`：`.xlsx` からシート PDF を生成する際に使用）
 - OpenAI API 互換エンドポイント（`MARKVAL_MODEL` / `OPENAI_MODEL` でモデル、`MARKVAL_BASE_URL` / `OPENAI_BASE_URL` でベース URL を変更可。デフォルト: `https://api.openai.com/v1`, `gpt-4o-mini`。OpenAI 公式等では `MARKVAL_API_KEY` / `OPENAI_API_KEY` が必須、ローカルエンドポイントでは省略時に `"EMPTY"` を使用）
-- System One エンドポイント（`/v1/systemone`：`MARKVAL_SYSTEMONE_BASE_URL` でベース URL、`MARKVAL_SYSTEMONE_MODEL` でモデルを指定可。デフォルト: `http://localhost:11434`, `kev:latest`。接続失敗時は決定論的フォールバック／全行保持へ安全にフォールバック）
+- System One エンドポイント（`/v1/systemone`：`MARKVAL_SYSTEMONE_BASE_URL` でベース URL、`MARKVAL_SYSTEMONE_MODEL` でモデル、LiteLLM Proxy 等の認証が必要な場合は `MARKVAL_SYSTEMONE_API_KEY` で Bearer トークンを指定可。デフォルト: `http://localhost:11434`, `kev:latest`。接続失敗時は決定論的フォールバック／全行保持へ安全にフォールバック）
 - Yomitoku OCR API（任意：文字が埋め込まれていない画像 PDF ページを自動 OCR する場合に使用。`MARKVAL_OCR_API_KEY` / `YOMITOKU_API_KEY` と `MARKVAL_OCR_BASE_URL` / `YOMITOKU_BASE_URL` を設定、デフォルト URL: `http://127.0.0.1:8000`、キャッシュ: `~/.cache/markval/ocr`、`--no-ocr` で無効化可）
 
 > **注意**: 出典 PDF ファイル（`pdfs/`）、サンプル Excel（`examples/`）、文献ライブラリ JSON（`library/`）、出力物（`output/`）はリポジトリには含まれていません。照合したい出典 PDF は `pdfs/` 等に配置し、サンプル Excel が必要な場合は下記の `scripts/` を実行して生成してください。
@@ -23,7 +23,7 @@ Pi や OpenCode などの軽量ハーネスからの **Agent Skill 実行** と�
 | 種別 | エンドポイント / 実装 | 設定（環境変数・オプション） | 担当する処理 |
 | --- | --- | --- | --- |
 | **OpenAI 互換 LLM** | `/v1/chat/completions`<br>([`local_llm.py`](src/markval/local_llm.py)) | `MARKVAL_MODEL` / `OPENAI_MODEL`<br>`MARKVAL_BASE_URL` / `OPENAI_BASE_URL`<br>`MARKVAL_API_KEY` / `OPENAI_API_KEY`<br>(`--model`, `--base-url`, `--api-key`) | **自由記述の JSON 生成・意味解釈**<br>① Excel シート全体のテキストダンプから対象セルの `row_label` / `col_label` / `unit` / `context_note` を抽出（`extract_context_with_llm`）<br>② `studio` でドラッグ選択した PDF 領域から項目メタデータ（アンカー・物理量・単位・ページ・節・備考）を提案（`suggest_curated_record_with_llm`） |
-| **System One 意思決定モデル** | `/v1/systemone`<br>([`systemone.py`](src/markval/systemone.py)) | `MARKVAL_SYSTEMONE_MODEL`<br>`MARKVAL_SYSTEMONE_BASE_URL`<br>(`--systemone-model`, `--systemone-base-url`) | **離散選択（`choice`）＋確率スコアによる高速・並列判定**<br>① Excel セルと PDF 候補（`C1..Ck` / `none`）の多肢選択照合と確率に基づく `OK` / `WARN` / `UNRESOLVED` 判定（`SystemOneMatcher`：`p >= 0.8` で `OK`、`0.5 <= p < 0.8` で `WARN`）<br>② 文献ライブラリ作成・整理時のノイズ行（ページ番号・年号・見出し等）の `keep` / `drop` 二値フィルタリング（`SystemOneFilter`：`P(keep) >= threshold` を保持） |
+| **System One 意思決定モデル** | `/v1/systemone`<br>([`systemone.py`](src/markval/systemone.py)) | `MARKVAL_SYSTEMONE_MODEL`<br>`MARKVAL_SYSTEMONE_BASE_URL`<br>`MARKVAL_SYSTEMONE_API_KEY`<br>(`--systemone-model`, `--systemone-base-url`, `--systemone-api-key`) | **離散選択（`choice`）＋確率スコアによる高速・並列判定**<br>① Excel セルと PDF 候補（`C1..Ck` / `none`）の多肢選択照合と確率に基づく `OK` / `WARN` / `UNRESOLVED` 判定（`SystemOneMatcher`：`p >= 0.8` で `OK`、`0.5 <= p < 0.8` で `WARN`）<br>② 文献ライブラリ作成・整理時のノイズ行（ページ番号・年号・見出し等）の `keep` / `drop` 二値フィルタリング（`SystemOneFilter`：`P(keep) >= threshold` を保持） |
 | **Yomitoku OCR** | `/studio/v1/document/analyze`<br>([`yomitoku_ocr.py`](src/markval/yomitoku_ocr.py)) | `MARKVAL_OCR_BASE_URL` / `YOMITOKU_BASE_URL`<br>`MARKVAL_OCR_API_KEY` / `YOMITOKU_API_KEY`<br>`MARKVAL_OCR_DPI`, `MARKVAL_OCR_CACHE_DIR` | **画像 PDF ページの文字・座標抽出**<br>埋め込みテキストを持たない PDF ページのみ PNG 化して OCR を実行（`--no-ocr` で無効化可） |
 
 ### サブコマンド別の利用内訳

@@ -85,6 +85,14 @@ ApiKeyOpt = Annotated[
         help="OpenAI-compatible API key (required for LLM calls)",
     ),
 ]
+SystemOneApiKeyOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--systemone-api-key",
+        envvar="MARKVAL_SYSTEMONE_API_KEY",
+        help="System One Bearer API key",
+    ),
+]
 OcrOpt = Annotated[
     bool,
     typer.Option("--ocr/--no-ocr", help="Use Yomitoku OCR API when a PDF page has no embedded text"),
@@ -459,6 +467,7 @@ def match(
             help="System One endpoint base URL",
         ),
     ] = DEFAULT_SYSTEMONE_BASE_URL,
+    systemone_api_key: SystemOneApiKeyOpt = None,
     concurrency: Annotated[
         int,
         typer.Option("--concurrency", help="Parallel /v1/systemone requests"),
@@ -517,6 +526,7 @@ def match(
         pairs,
         model=systemone_model,
         base_url=systemone_base_url,
+        api_key=systemone_api_key,
         concurrency=concurrency,
     )
     table_path = write_evidence_table(rows, Path(out_dir) / "3_evidence_table.xlsx")
@@ -600,6 +610,7 @@ def auto(
             help="System One endpoint base URL",
         ),
     ] = DEFAULT_SYSTEMONE_BASE_URL,
+    systemone_api_key: SystemOneApiKeyOpt = None,
     concurrency: Annotated[
         int,
         typer.Option("--concurrency", help="Parallel /v1/systemone requests"),
@@ -627,6 +638,7 @@ def auto(
         api_key=api_key,
         systemone_model=systemone_model,
         systemone_base_url=systemone_base_url,
+        systemone_api_key=systemone_api_key,
         concurrency=concurrency,
         top_k=top_k,
         lib_dir=lib_dir,
@@ -675,6 +687,7 @@ def build_library(
             help="System One endpoint base URL",
         ),
     ] = DEFAULT_SYSTEMONE_BASE_URL,
+    systemone_api_key: SystemOneApiKeyOpt = None,
     threshold: Annotated[
         float,
         typer.Option("--threshold", help="Minimum P(keep) threshold in [0.0, 1.0]"),
@@ -723,6 +736,7 @@ def build_library(
                 pdf_path=pdf_path,
                 systemone_model=systemone_model,
                 systemone_base_url=systemone_base_url,
+                systemone_api_key=systemone_api_key,
                 systemone_threshold=threshold,
                 systemone_concurrency=concurrency,
                 ocr_client=ocr_client,
@@ -739,6 +753,7 @@ def build_library(
                 pdf_path=pdf_path,
                 systemone_model=systemone_model,
                 systemone_base_url=systemone_base_url,
+                systemone_api_key=systemone_api_key,
                 systemone_threshold=threshold,
                 systemone_concurrency=concurrency,
                 ocr_client=ocr_client,
@@ -784,6 +799,7 @@ def studio(
             help="System One endpoint base URL",
         ),
     ] = DEFAULT_SYSTEMONE_BASE_URL,
+    systemone_api_key: SystemOneApiKeyOpt = None,
     systemone_threshold: Annotated[
         float,
         typer.Option("--systemone-threshold", help="Minimum P(keep) threshold in [0.0, 1.0]"),
@@ -826,6 +842,7 @@ def studio(
         api_key=api_key,
         systemone_model=systemone_model,
         systemone_base_url=systemone_base_url,
+        systemone_api_key=systemone_api_key,
         systemone_threshold=systemone_threshold,
         ocr_client=ocr_client,
         enable_ocr=ocr,

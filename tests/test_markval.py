@@ -977,3 +977,113 @@ def test_yomitoku_ocr_skips_text_pdf_and_handles_missing_key_or_errors(
     )
     idx_err = PdfCorpusIndex([scanned_pdf], ocr_client=err_client)
     assert idx_err.pages_by_pdf[scanned_pdf.name][0].lines == []
+
+
+def test_systemone_api_key_header_and_env_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    from markval.models import PdfCandidate
+    from markval.systemone import (
+        LineContextItem,
+        SystemOneFilter,
+        SystemOneMatcher,
+        match_cells_with_systemone,
+        resolve_systemone_api_key,
+    )
+
+    monkeypatch.delenv("MARKVAL_SYSTEMONE_API_KEY", raising=False)
+    assert resolve_systemone_api_key() == ""
+    assert resolve_systemone_api_key("  explicit-key  ") == "explicit-key"
+
+    monkeypatch.setenv("MARKVAL_SYSTEMONE_API_KEY", "  sk-litellm-sys1  ")
+    assert resolve_systemone_api_key() == "sk-litellm-sys1"
+    assert resolve_systemone_api_key("") == ""
+
+    seen_auth_headers: list[str | None] = []
+
+    def auth_handler(request: httpx.Request) -> httpx.Response:
+        seen_auth_headers.append(request.headers.get("Authorization"))
+        if request.headers.get("Authorization") != "Bearer sk-litellm-sys1":
+            return httpx.Response(401, json={"error": "Unauthorized"})
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    "keep_record": {"type": "choice", "choice": "keep", "probabilities": {"keep": 0.9}},
+                    "candidate": {"type": "choice", "choice": "C1", "probabilities": {"C1": 0.9}},
+                }
+            },
+        )
+
+    transport = httpx.MockTransport(auth_handler)
+    item = LineContextItem(
+        key=(1, 0),
+        pdf_name="spec.pdf",
+        pdf_page=1,
+        section_hint="",
+        prev_line="",
+        target_line="SS400 245",
+        next_line="",
+        anchor_text="SS400",
+        sample_tokens=["245"],
+    )
+    s1_filter = SystemOneFilter(
+        model="strands_decider/strands-decider-2B-hobson-v19",
+        base_url="http://localhost:4000",
+        concurrency=1,
+        transport=transport,
+    )
+    assert s1_filter.filter_keys([item]) == {(1, 0)}
+
+    cell = SheetInputCell(
+        item_id="#1",
+        sheet_name="S1",
+        cell_ref="B2",
+        row_label="SS400",
+        col_label="降伏点",
+        raw_value=245,
+        numeric_value=245.0,
+    )
+    cand = PdfCandidate(
+        cand_id="C1",
+        pdf_name="spec.pdf",
+        pdf_path="spec.pdf",
+        pdf_page=1,
+        anchor_text="SS400",
+        matched_token="245",
+        line_snippet="SS400 245",
+        match_kind="anchor+exact_num",
+    )
+    rows = match_cells_with_systemone(
+        [(cell, [cand])],
+        model="strands_decider/strands-decider-2B-hobson-v19",
+        base_url="http://localhost:4000",
+        concurrency=1,
+        transport=transport,
+    )
+    assert rows[0].status == "OK"
+    assert "SystemOne:" in rows[0].notes
+    assert seen_auth_headers == ["Bearer sk-litellm-sys1", "Bearer sk-litellm-sys1"]
+
+    monkeypatch.delenv("MARKVAL_SYSTEMONE_API_KEY", raising=False)
+    seen_no_auth: list[str | None] = []
+
+    def no_auth_handler(request: httpx.Request) -> httpx.Response:
+        seen_no_auth.append(request.headers.get("Authorization"))
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    "candidate": {"type": "choice", "choice": "C1", "probabilities": {"C1": 0.9}},
+                }
+            },
+        )
+
+    matcher_no_key = SystemOneMatcher(
+        model="kev:latest",
+        base_url="http://localhost:11434",
+        concurrency=1,
+        transport=httpx.MockTransport(no_auth_handler),
+    )
+    matcher_no_key.match_all([(cell, [cand])])
+    assert seen_no_auth == [None]

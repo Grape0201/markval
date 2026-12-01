@@ -84,6 +84,7 @@ def _resolve_systemone_filter(
     systemone_filter: SystemOneFilter | None = None,
     systemone_model: str | None = None,
     systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+    systemone_api_key: str | None = None,
     systemone_threshold: float = 0.5,
     systemone_concurrency: int = 4,
 ) -> SystemOneFilter | None:
@@ -95,6 +96,7 @@ def _resolve_systemone_filter(
     return SystemOneFilter(
         model=model,
         base_url=systemone_base_url,
+        api_key=systemone_api_key,
         threshold=systemone_threshold,
         concurrency=systemone_concurrency,
     )
@@ -106,6 +108,7 @@ def build_library_draft(
     systemone_filter: SystemOneFilter | None = None,
     systemone_model: str | None = None,
     systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+    systemone_api_key: str | None = None,
     systemone_threshold: float = 0.5,
     systemone_concurrency: int = 4,
     ocr_client: YomitokuOcrClient | None = None,
@@ -122,6 +125,7 @@ def build_library_draft(
         systemone_filter=systemone_filter,
         systemone_model=systemone_model,
         systemone_base_url=systemone_base_url,
+        systemone_api_key=systemone_api_key,
         systemone_threshold=systemone_threshold,
         systemone_concurrency=systemone_concurrency,
     )
@@ -223,6 +227,7 @@ def filter_library_doc(
     systemone_filter: SystemOneFilter | None = None,
     systemone_model: str | None = None,
     systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+    systemone_api_key: str | None = None,
     systemone_threshold: float = 0.5,
     systemone_concurrency: int = 4,
     ocr_client: YomitokuOcrClient | None = None,
@@ -236,6 +241,7 @@ def filter_library_doc(
         systemone_filter=systemone_filter,
         systemone_model=systemone_model,
         systemone_base_url=systemone_base_url,
+        systemone_api_key=systemone_api_key,
         systemone_threshold=systemone_threshold,
         systemone_concurrency=systemone_concurrency,
     )
@@ -328,6 +334,7 @@ def load_library_doc(
     *,
     systemone_model: str | None = None,
     systemone_base_url: str = DEFAULT_SYSTEMONE_BASE_URL,
+    systemone_api_key: str | None = None,
     systemone_threshold: float = 0.5,
     ocr_client: YomitokuOcrClient | None = None,
     enable_ocr: bool = True,
@@ -340,6 +347,7 @@ def load_library_doc(
             pdf_path,
             systemone_model=systemone_model,
             systemone_base_url=systemone_base_url,
+            systemone_api_key=systemone_api_key,
             systemone_threshold=systemone_threshold,
             ocr_client=ocr_client,
             enable_ocr=enable_ocr,
